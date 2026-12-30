@@ -14,4 +14,6 @@ install -m 755 "$P/target/debug/libabox_ffi.dylib" "$lib"
 codesign --force --sign - "$lib"
 codesign --force --sign - --preserve-metadata=entitlements,identifier,flags "$app"
 codesign --verify --deep --strict "$app"
-open "$app"
+if [[ "${1:-}" != --build-only ]]; then
+  open "$app"
+fi

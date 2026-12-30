@@ -1,0 +1,97 @@
+name: Build ABox
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'apps/abox/**'
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'scripts/*.sh'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android-arm64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-26
+          - platform: ios-simulator-arm64
+            runner: macos-26
+          - platform: windows-x64
+            runner: windows-2025
+          - platform: windows-arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+      - name: Prepare tools
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cd apps/abox
+          flutter pub get --enforce-lockfile
+      - name: Build Android APK
+        if: runner.os == 'Linux'
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+          rustup target add aarch64-linux-android
+          bash scripts/build-android.sh
+          mkdir dist
+          cp apps/abox/build/app/outputs/flutter-apk/app-debug.apk dist/ABox.apk
+          unzip -t dist/ABox.apk lib/arm64-v8a/libabox_ffi.so
+      - name: Build Apple app
+        if: runner.os == 'macOS'
+        run: |
+          if [[ "${{ matrix.platform }}" == macos-arm64 ]]; then
+            bash scripts/run-macos.sh --build-only
+            app=apps/abox/build/macos/Build/Products/Debug/abox.app
+          else
+            rustup target add aarch64-apple-ios-sim
+            bash scripts/run-ios-sim.sh --build-only
+            app=apps/abox/build/ios/iphonesimulator/Runner.app
+          fi
+          mkdir dist
+          ditto -c -k --keepParent "$app" dist/ABox.app.zip
+      - name: Build portable Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked -p abox-ffi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location apps/abox
+          flutter build windows --release --dart-define=ABOX_LIB=abox_ffi.dll
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          $arch = "${{ matrix.platform }}".Split('-')[1]
+          Copy-Item "apps/abox/build/windows/$arch/runner/Release" dist -Recurse
+          Copy-Item target/debug/abox_ffi.dll dist/
+          Get-Item dist/abox.exe, dist/abox_ffi.dll, dist/flutter_windows.dll
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ABox-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
