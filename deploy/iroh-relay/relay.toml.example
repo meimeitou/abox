@@ -1,0 +1,17 @@
+# iroh-relay 1.7.0. Replace all three placeholders before installation.
+enable_relay = true
+enable_quic_addr_discovery = true
+http_bind_addr = "127.0.0.1:8080"
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:9090"
+relay_urls = ["https://relay-cn1.example.com/"]
+min_protocol_version = "iroh-relay-v3"
+access.allowlist = ["MAC_FULL_ENDPOINT_ID", "PHONE_FULL_ENDPOINT_ID"]
+
+[tls]
+hostname = "relay-cn1.example.com"
+https_bind_addr = "0.0.0.0:443"
+quic_bind_addr = "0.0.0.0:7842"
+cert_mode = "Manual"
+manual_cert_path = "/etc/abox-relay/fullchain.pem"
+manual_key_path = "/etc/abox-relay/privkey.pem"

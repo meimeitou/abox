@@ -1,0 +1,12 @@
+[package]
+name = "abox-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+abox-core.workspace = true
+
+[[bin]]
+name = "abox"
+path = "src/main.rs"

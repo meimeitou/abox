@@ -1,0 +1,33 @@
+/target/
+/tmp/
+/output/
+# Local design exports. Keep the architecture diagram used by the docs.
+/docs/design/*
+!/docs/design/abox-architecture.svg
+.DS_Store
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+/config/client.toml
+/deploy/iroh-relay/relay.toml
+/apps/abox/.dart_tool/
+/apps/abox/build/
+**/.flutter-plugins*
+**/local.properties
+/apps/abox/android/app/src/debug/jniLibs/arm64-v8a/libabox_ffi.so
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

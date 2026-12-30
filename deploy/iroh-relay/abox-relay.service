@@ -1,0 +1,29 @@
+[Unit]
+Description=ABox Iroh Relay
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+User=abox-relay
+Group=abox-relay
+Environment=RUST_LOG=info
+ExecStartPre=/usr/bin/test -s /etc/abox-relay/relay.toml
+ExecStartPre=/usr/bin/test -r /etc/abox-relay/privkey.pem
+ExecStartPre=/usr/bin/test -r /etc/abox-relay/fullchain.pem
+ExecStart=/usr/local/bin/iroh-relay --config-path /etc/abox-relay/relay.toml
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+UMask=0077
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

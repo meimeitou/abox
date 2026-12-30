@@ -1,0 +1,18 @@
+[Unit]
+Description=ABox Iroh Relay TCP passthrough to the existing TLS listener
+Requires=abox-relay-18443.socket
+Wants=abox-relay.service
+After=abox-relay.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=128 127.0.0.1:443
+DynamicUser=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+Restart=on-failure
+RestartSec=2

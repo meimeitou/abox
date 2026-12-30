@@ -1,0 +1,33 @@
+name: abox
+description: "A new Flutter project."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  crypto: ^3.0.7
+  ffi: ^2.2.0
+  flutter_markdown_plus: ^1.1.0
+  sqflite: ^2.4.2
+  sqflite_common_ffi: ^2.3.6
+  # Keep native hooks out of the shared Flutter SDK build on macOS.
+  path_provider_foundation: 2.5.1
+  qr_flutter: ^4.1.0
+  mobile_scanner: ^7.5.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  sqlite3: ^2.9.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/
+    - assets/providers/
