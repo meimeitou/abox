@@ -58,7 +58,9 @@ class DeviceInfo {
 
   static DeviceInfo? parse(Map data) {
     final platform = data['platform'];
-    if (!const {'Android', 'iOS', 'macOS'}.contains(platform)) return null;
+    if (!const {'Android', 'iOS', 'macOS', 'Windows', 'Linux'}.contains(platform)) {
+      return null;
+    }
     for (final k in ['model', 'system', 'app']) {
       final v = data[k];
       if (v is! String ||
@@ -96,6 +98,9 @@ class Peer {
     : clipboard = data['clipboard'] as String? ?? 'ask',
       id = data['id'] as String,
       code = data['code'] as String,
+      initiated = data['initiated'] == true,
+      direction = data['route']?['direction'] ?? 'auto',
+      addresses = (data['route']?['addresses'] as List? ?? []).cast<String>(),
       nearby = data['nearby'] as bool,
       trusted = data['trusted'] as bool,
       path = data['path'] as String?,
@@ -104,6 +109,9 @@ class Peer {
       session = data['session'] ?? '',
       connected = data['connected'] as bool;
   final String? path, relayHost;
+  final String direction;
+  final List<String> addresses;
+  final bool initiated;
   final int? rtt;
   final String id, code, clipboard;
   final String session;
@@ -152,6 +160,8 @@ class Peer {
 class LanState {
   LanState(Map<String, dynamic> data)
     : id = data['id'] as String,
+      listenPort = data['listen_port'] ?? 0,
+      bound = (data['bound'] as List? ?? []).cast<String>(),
       interfaces = data['interfaces'] as int,
       pairingPeer = data['pairing_peer'] as String?,
       pairingFailed = data['pairing_failed'] == true,
@@ -166,7 +176,8 @@ class LanState {
           .map(Peer.new)
           .toList();
   final String id;
-  final int interfaces;
+  final int interfaces, listenPort;
+  final List<String> bound;
   final bool relayReady, pairingFailed;
   final String? pairingPeer;
   final List<Transfer> transfers;
@@ -240,7 +251,11 @@ class NearbyRecovery {
   bool due(LanState state, int seconds) {
     final stalled = {
       for (final p in state.peers)
-        if (p.trusted && p.nearby && !p.connected) p.id,
+        if (p.trusted &&
+            p.direction != 'listen' &&
+            (p.nearby || p.addresses.isNotEmpty) &&
+            !p.connected)
+          p.id,
     };
     _waiting.removeWhere((id, _) => !stalled.contains(id));
     for (final id in stalled) {
@@ -366,6 +381,11 @@ class Lan implements AgentPort {
           Bool Function(Pointer<Void>, Pointer<Utf8>),
           bool Function(Pointer<Void>, Pointer<Utf8>)
         >('abox_lan_ticket');
+    _direct = lib
+        .lookupFunction<
+          Bool Function(Pointer<Void>, Pointer<Utf8>),
+          bool Function(Pointer<Void>, Pointer<Utf8>)
+        >('abox_lan_direct');
     _invite = lib
         .lookupFunction<
           Bool Function(Pointer<Void>, Pointer<Utf8>),
@@ -587,6 +607,13 @@ class Lan implements AgentPort {
   late Pointer<Void> _handle;
   late final bool Function(Pointer<Void>, Pointer<Utf8>) _invite;
   late final bool Function(Pointer<Void>, Pointer<Utf8>) _ticket;
+  late final bool Function(Pointer<Void>, Pointer<Utf8>) _direct;
+  bool direct(Map<String, dynamic> edit) =>
+      _handle != nullptr &&
+      using(
+        (arena) =>
+            _direct(_handle, jsonEncode(edit).toNativeUtf8(allocator: arena)),
+      );
   bool ticket(String command) =>
       _handle != nullptr &&
       using(
@@ -727,4 +754,89 @@ String sizeText(int bytes) {
     return '${(bytes / 1073741824).toStringAsFixed(2)} GiB';
   }
   return '${(bytes / 1048576).toStringAsFixed(2)} MiB';
+}
+
+// Call the OS association directly, without a shell command or arguments.
+// The path is constructed locally from a verified receipt, never from RPC.
+bool _windowsOpen(String value) {
+  final open = DynamicLibrary.open('shell32.dll')
+      .lookupFunction<
+        IntPtr Function(
+          IntPtr,
+          Pointer<Utf16>,
+          Pointer<Utf16>,
+          Pointer<Utf16>,
+          Pointer<Utf16>,
+          Int32,
+        ),
+        int Function(
+          int,
+          Pointer<Utf16>,
+          Pointer<Utf16>,
+          Pointer<Utf16>,
+          Pointer<Utf16>,
+          int,
+        )
+      >('ShellExecuteW');
+  return using(
+    (arena) =>
+        open(
+          0,
+          'open'.toNativeUtf16(allocator: arena),
+          value.toNativeUtf16(allocator: arena),
+          nullptr,
+          nullptr,
+          1,
+        ) >
+        32,
+  );
+}
+
+Future<bool> windowsOpen(
+  String kind,
+  String value,
+  Transfer? receipt,
+  String root,
+  bool Function() live,
+) async {
+  if (!Platform.isWindows) return false;
+  if (kind == 'app' && value == '计算器') {
+    return live() && _windowsOpen(r'C:\Windows\System32\calc.exe');
+  }
+  if (kind == 'link' && value.startsWith('https://')) {
+    return live() && _windowsOpen(value);
+  }
+  if (kind != 'file' ||
+      receipt == null ||
+      !RegExp(r'^[a-f0-9]{64}$').hasMatch(receipt.id)) {
+    return false;
+  }
+  final ext = receipt.name.split('.').last.toLowerCase();
+  if (!{'png', 'jpg', 'jpeg', 'pdf'}.contains(ext)) return false;
+  final folder = await Directory('$root/preview').create(recursive: true);
+  final target = '${folder.path}/${receipt.id}.$ext';
+  if (await FileSystemEntity.type(target, followLinks: false) ==
+      FileSystemEntityType.link) {
+    return false;
+  }
+  final file = await File('$root/inbox/${receipt.id}.data').copy(target);
+  return live() && _windowsOpen(file.absolute.path.replaceAll('/', r'\'));
+}
+
+bool windowsForeground() {
+  if (!Platform.isWindows) return false;
+  final user = DynamicLibrary.open('user32.dll');
+  final window = user.lookupFunction<IntPtr Function(), int Function()>(
+    'GetForegroundWindow',
+  )();
+  if (window == 0) return false;
+  final owner = user
+      .lookupFunction<
+        Uint32 Function(IntPtr, Pointer<Uint32>),
+        int Function(int, Pointer<Uint32>)
+      >('GetWindowThreadProcessId');
+  return using((arena) {
+    final process = arena<Uint32>();
+    return owner(window, process) != 0 && process.value == pid;
+  });
 }

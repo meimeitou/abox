@@ -5,6 +5,7 @@ import 'package:abox/directories.dart';
 import 'package:abox/file_manager.dart';
 import 'package:abox/lan.dart';
 import 'package:abox/main.dart';
+import 'package:abox/result_card.dart';
 import 'package:abox/workspace.dart';
 import 'package:flutter/gestures.dart'
     show PointerDeviceKind, kSecondaryMouseButton;
@@ -15,6 +16,8 @@ import 'package:material_ui/material_ui.dart';
 class _Files implements DirectoryService {
   @override
   final book = Conversations();
+  @override
+  late final tasks = FileTasks(this);
   final peer = Peer({
     'id': 'a' * 64,
     'trusted': true,
@@ -51,6 +54,142 @@ class _Files implements DirectoryService {
 }
 
 void main() {
+  test('preview identifies the read action by its source row', () {
+    final rows = [
+      for (final n in [1, 2])
+        <String, dynamic>{'peer': 'p', 'path': 'doc$n.png', 'hash': 'h$n'},
+    ];
+    final f = ResultFile(
+      {
+        'rows': rows,
+        'actions': [
+          {'op': 'read', 'row': rows[1]},
+        ],
+        'images': {'0': 'second'},
+      },
+      0,
+      {},
+    );
+    expect(f.picture, isNull);
+    expect(f.at(1).picture, 'second');
+  });
+  test(
+    'desktop previews reuse an unchanged image and invalidate replaced bytes',
+    () {
+      final job = <String, dynamic>{
+        'rows': [<String, dynamic>{}, <String, dynamic>{}],
+        'images': <String, String>{'0': 'AQID', '1': 'BAUG'},
+      };
+      final result = ResultFile(job, 0, {});
+      final image = result.previewImage;
+      expect(image, isNotNull);
+      expect(result.at(0).previewImage, same(image));
+      expect(result.at(1).previewImage, isNot(same(image)));
+      job['images']['0'] = 'BwgJ';
+      expect(result.previewImage!.bytes, [7, 8, 9]);
+      job['images']['0'] = '?';
+      expect(result.previewImage, isNull);
+      job['images'].clear();
+      expect(result.previewImage, isNull);
+    },
+  );
+  testWidgets(
+    'desktop shows inline files, switches previews and keeps narrow previews modal',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.reset);
+      final service = _Files();
+      final book = service.book;
+      addTearDown(book.dispose);
+      book.execution.identify('f' * 64);
+      book.current.append(
+        Turn('查找文件', '')
+          ..status = 'complete'
+          ..tool = 'complete'
+          ..toolName = 'file_tasks'
+          ..result = {'job': 'sample'},
+      );
+      service.tasks.jobs.add({
+        'id': 'sample',
+        'state': '已完成',
+        'plan': TaskPlan(['search'], 'sample', '整理', '归档-').wire,
+        'actions': [],
+        'results': [],
+        'rows': [
+          for (final i in [0, 1])
+            <String, dynamic>{
+              'peer': service.peer.id,
+              'path': 'docs/sample$i.txt',
+              'size': 512,
+              'hash': 'b' * 64,
+            },
+        ],
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Workspace(
+            onTheme: (_) {},
+            coreStatus: 'ok',
+            peers: service.online,
+            running: true,
+            busy: false,
+            localId: book.execution.self,
+            clips: null,
+            onSend: (_) {},
+            onPair: (_) {},
+            transfers: const [],
+            transferTile: (_) => const SizedBox.shrink(),
+            connectionSettings: const [],
+            directories: service,
+            conversations: book,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> click(Finder finder) async {
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      }
+
+      expect(find.byTooltip('展开辅助栏'), findsOneWidget);
+      await click(find.byKey(const ValueKey('execution-device')));
+      expect(find.text('对话执行设备'), findsOneWidget);
+      // A menu anchored to the header must track its control when the window
+      // changes size, including the compact desktop header breakpoint.
+      double menuTop() => tester.getTopLeft(find.text('对话执行设备')).dy;
+      double buttonBottom() => tester
+          .getBottomLeft(find.byKey(const ValueKey('execution-device')))
+          .dy;
+      final gap = menuTop() - buttonBottom();
+      tester.view.physicalSize = const Size(1264, 681);
+      await tester.pumpAndSettle();
+      expect(menuTop() - buttonBottom(), closeTo(gap, 1));
+      await tester.tapAt(const Offset(15, 100));
+      tester.view.physicalSize = const Size(1440, 900);
+      await tester.pumpAndSettle();
+      final result = find.byKey(const ValueKey('pick-sample-0'));
+      await click(result);
+      expect(find.text('文件预览'), findsOneWidget);
+      expect(find.byType(Draggable<ResultFile>), findsWidgets);
+      await click(find.byKey(const ValueKey('preview-thumb-1')));
+      expect(find.text('sample1.txt'), findsNWidgets(2));
+      await click(find.byTooltip('关闭预览'));
+      expect(find.text('文件预览'), findsNothing);
+      tester.view.physicalSize = const Size(960, 640);
+      await tester.pumpAndSettle();
+      await click(result);
+      expect(find.text('文件预览'), findsOneWidget);
+      await click(find.byTooltip('关闭预览'));
+      expect(find.text('文件预览'), findsNothing);
+      book.current.agentName = '跨设备项目资料整理和文件管理助手' * 4;
+      await book.save();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   test('direct file manifests reject traversal, unknown sizes and oversized batches', () {
     Entry item(String name, [int size = 123]) => {
       'path': ['folder', name],

@@ -1,19 +1,14 @@
 [Unit]
-Description=ABox TCP reachability monitor
+Description=ABox headless peer
 After=network.target
 
 [Service]
-User=abox
-Group=abox
-ExecStart=/usr/local/bin/abox run --config /etc/abox/client.toml
+Type=simple
+ExecStart=%h/.local/bin/abox run
 Restart=on-failure
-RestartPreventExitStatus=2
 RestartSec=5
+UMask=0077
 NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-CapabilityBoundingSet=
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

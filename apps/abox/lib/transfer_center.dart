@@ -141,6 +141,23 @@ class _TransferCenterState extends State<TransferCenter> {
     final rows = <({String kind, String group, Widget Function() build})>[];
     void add(String group, Widget Function() build, [String kind = '传输']) =>
         rows.add((kind: kind, group: group, build: build));
+    final x = widget.book?.execution;
+    if (x != null) {
+      for (final j in x.actions.values.toList().reversed) {
+        final state = j['state'];
+        add(
+          switch (state) {
+            'failed' || 'interrupted' || 'unknown' => '失败',
+            'revoked' || 'expired' || 'cancelled' => '已取消',
+            'opened' || 'saved' || 'delivered' => '已完成',
+            'pending' => '等待中',
+            _ => '进行中',
+          },
+          () => RemoteActionTile(x, j),
+          '智能体',
+        );
+      }
+    }
     final service = widget.service;
     if (service != null) {
       final engine = service.tasks;
@@ -437,6 +454,73 @@ class _TransferCenterState extends State<TransferCenter> {
                       ),
               ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class RemoteActionTile extends StatelessWidget {
+  const RemoteActionTile(this.execution, this.job, {super.key});
+  final ExecutionLocation execution;
+  final Json job;
+  @override
+  Widget build(BuildContext context) {
+    final incoming = job['incoming'] == true;
+    final peer = execution.name(job['peer']);
+    final file = job['kind'] == 'file';
+    final state = job['state'];
+    final pending = state == 'pending';
+    final connected = execution.mesh.online.containsKey(job['peer']);
+    final role = incoming ? '$peer 请求打开' : '目标 · $peer';
+    final value = job['value'] as String;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(role, style: Theme.of(context).textTheme.titleSmall),
+            if (job['from'] != job['peer'] && job['from'] != execution.self)
+              Text(
+                '${incoming ? "对方标注的发起端" : "发起"} · ${execution.name(job["from"])}',
+              ),
+            const SizedBox(height: 6),
+            if (job['kind'] == 'link') Text('域名 · ${Uri.parse(value).host}'),
+            SelectableText(value),
+            const SizedBox(height: 6),
+            Text(
+              !connected && pending
+                  ? '等待设备重新连接'
+                  : incoming && pending
+                  ? '是否允许在本机打开？'
+                  : RemoteActions.labels[state] ?? '处理中',
+            ),
+            if (!incoming && state == 'unknown' && job['submitted'] == true)
+              TextButton(
+                onPressed: connected
+                    ? () => execution.refreshReceipt(job)
+                    : null,
+                child: const Text('核对回执'),
+              ),
+            if (pending && incoming)
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 6,
+                children: [
+                  TextButton(
+                    onPressed: () => execution.decide(job, false),
+                    child: Text(file ? '仅保存' : '拒绝'),
+                  ),
+                  FilledButton(
+                    onPressed: connected
+                        ? () => execution.decide(job, true)
+                        : null,
+                    child: const Text('允许一次'),
+                  ),
+                ],
+              ),
           ],
         ),
       ),

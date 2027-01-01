@@ -23,10 +23,16 @@ void main() {
     await tester.drag(find.byType(Scrollable).last, const Offset(0, -480));
     await advance();
     expect(
-      find.text(libraryPath.isEmpty ? '未连接 · 未指定 ABOX_LIB' : '已加载 · ABI v2'),
+      find.text(
+        libraryPath.isEmpty
+            ? '未连接 · 未指定 ABOX_LIB'
+            : '已加载 · ABI v$expectedAbiVersion',
+      ),
       findsOneWidget,
     );
     expect(find.text('尚未接入 · 未修改系统网络'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
+    // Drain the final background-grant report after disposing the live core.
+    await tester.pump(const Duration(seconds: 6));
   });
 }

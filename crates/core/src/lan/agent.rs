@@ -35,6 +35,7 @@ pub(super) struct Agent(Arc<Mutex<Inner>>);
 
 #[derive(Default)]
 struct Inner {
+    reader: Option<LocalReader>,
     files: Option<super::Files>,
     next_id: u64,
     pending: Option<Approval>,
@@ -190,7 +191,33 @@ pub struct Chat {
     runtime: tokio::runtime::Runtime,
 }
 
+pub type LocalReader = Arc<dyn Fn(Value) -> Value + Send + Sync>;
+#[derive(Clone)]
+struct ReadLibrary(LocalReader);
+impl Tool for ReadLibrary {
+    const NAME: &'static str = "linux_library";
+    type Args = Value;
+    type Output = Value;
+    type Error = Infallible;
+    fn description(&self) -> String {
+        "Query Linux device usage or search authorized files by name. No mutations.".into()
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object","properties":{"operation":{"type":"string","enum":["status","search"]},"keyword":{"type":"string"}},"required":["operation"],"additionalProperties":false})
+    }
+    async fn call(&self, _: &mut ToolContext, args: Value) -> Result<Value, Infallible> {
+        let read = self.0.clone();
+        Ok(tokio::task::spawn_blocking(move || read(args))
+            .await
+            .unwrap_or_else(|_| json!({"error":"unavailable"})))
+    }
+}
 impl Chat {
+    pub fn with_reader(read: LocalReader) -> Result<Self> {
+        let chat = Self::open()?;
+        chat.engine.lock().reader = Some(read);
+        Ok(chat)
+    }
     pub fn open() -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -428,6 +455,8 @@ impl Agent {
     ) -> Result<&'static str> {
         let started = Instant::now();
         let local = context.local_devices.is_some();
+        let reader = self.lock().reader.clone();
+        let has_reader = reader.is_some();
         let model = context.model;
         let transport = rig_reqwest::ReqwestClient::from(http_client()?);
         let mut builder = match model.protocol {
@@ -449,7 +478,9 @@ impl Agent {
             }
         }
         .max_tokens(2048);
-        if context.workspace {
+        if let Some(read) = reader {
+            builder = builder.tool(ReadLibrary(read)).preamble(&context.system);
+        } else if context.workspace {
             builder = builder.tool(WorkspaceFiles(self.clone(), prompt.clone(),context.workflow)).preamble(if context.workflow {"只调用一次 workspace_files，返回 steps 数组和 keyword。按用户顺序规划多步操作。先 search 查找，read 预览文本，duplicates 内容查重，collect 下载，organize 按类型归档下载副本，mkdir 创建目录，copy 在来源复制，rename 加前缀，move 移动，trash 放入回收站。仅包含明确请求的操作。keyword 只逐字提取文件名关键词，匹配全部用空字符串。不要输出路径或设备。"} else {"只调用一次 workspace_files。查询用 search，查重用 duplicates，批量接收用 collect，分类整理用 organize。keyword 仅逐字摘取用户指定的文件名片段，不含引号和通配符，全部文件使用空字符串。不得猜测结果。"});
         } else if with_tool {
             let conn = conn.ok_or_else(|| anyhow::anyhow!("请选择已连接的配对设备"))?;
@@ -477,7 +508,9 @@ impl Agent {
                     .into_iter()
                     .flat_map(|(q, a)| [Message::user(q), Message::assistant(a)]),
             )
-            .max_turns(if context.workspace || with_tool || local {
+            .max_turns(if has_reader {
+                4
+            } else if context.workspace || with_tool || local {
                 2
             } else {
                 1

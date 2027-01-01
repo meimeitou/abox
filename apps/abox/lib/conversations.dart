@@ -1,4 +1,7 @@
 import 'dart:async';
+
+import 'package:crypto/crypto.dart' show sha256;
+
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -17,6 +20,11 @@ part 'conversation_sync.dart';
 part 'information.dart';
 part 'agent_settings.dart';
 part 'agent_mesh.dart';
+part 'execution_location.dart';
+part 'execution_events.dart';
+part 'remote_actions.dart';
+part 'shared_services.dart';
+part 'execution_advice.dart';
 part 'file_planner.dart';
 part 'library.dart';
 part 'workspace_index.dart';
@@ -145,6 +153,11 @@ class Turn {
       id = id ?? _id();
   final String id;
   String? parent;
+  // Immutable provenance. Never treat replicated metadata as authorization.
+  Json? origin;
+  String? summary;
+  String? get sender => origin?['sender'];
+  String? get executor => origin?['executor'];
   int? firstMs, tokens, outputTokens;
   int elapsedMs = 0;
   String toolName = '';
@@ -157,12 +170,14 @@ class Turn {
   String? error;
   bool get active => const {
     'starting',
+    'reconnecting',
     'streaming',
     'approval',
     'thinking',
     'transferring',
   }.contains(status);
   String get label => switch (status) {
+    'reconnecting' => '等待执行设备重新连接',
     'starting' => '正在连接模型',
     'streaming' => '正在生成',
     'thinking' => '已获批准，正在整理结果',
@@ -205,8 +220,12 @@ class Turn {
             parent: j['parent'],
           )
           ..update(j)
-          ..preferred = j['preferred'] ?? true;
-    if (t.active) {
+          ..preferred = j['preferred'] ?? true
+          ..origin = j['origin']
+          ..summary = j['summary'];
+    if (t.active && t.executor != null && t.sender != t.executor) {
+      t.status = 'reconnecting';
+    } else if (t.active) {
       t.status = 'cancelled';
       if (t.tool == 'pending') t.tool = 'interrupted';
     }
@@ -219,9 +238,47 @@ class Topic {
     : id = id ?? _id();
   final String id;
   Json? route;
+  String creator = '', creatorName = '', execution = '';
+  String? agentId, agentName;
+  bool automatic = false;
+  String? lastChoice;
+  Json? sharedModel;
+  Json? get modelRoute => sharedModel == null
+      ? route
+      : {
+          'peer': sharedModel!['peer'],
+          'service': sharedModel!['id'],
+          'system': ExecutionLocation.render(route?['system'] ?? ''),
+        };
+  bool explicitExecutor = false;
+  String? remoteModel;
+  String? remoteLabel;
+  Json get location => {
+    'creator': creator,
+    'name': creatorName,
+    'execution': execution,
+    'explicit': explicitExecutor,
+    'agent': agentId,
+    'agentName': agentName,
+    'model': remoteModel,
+    'label': remoteLabel,
+  };
+  void restoreLocation(Json? j) {
+    if (j == null) return;
+    creator = j['creator'] ?? '';
+    creatorName = j['name'] ?? '';
+    execution = j['execution'] ?? '';
+    explicitExecutor = j['explicit'] == true;
+    agentId = j['agent'];
+    agentName = j['agentName'];
+    remoteModel = j['model'];
+    remoteLabel = j['label'];
+  }
+
   List<Peer> filePeers = const [];
   bool autoTools = true;
   bool localDraft = false;
+  bool restoreDraft = false;
   bool pinned = false, customTitle = false;
   final alternatives = <Turn>[];
   // Synced history contains completed answers only. Remember the leading
@@ -310,6 +367,7 @@ class Topic {
       if (turn.status != 'complete' ||
           turn.tool.isNotEmpty ||
           turn.result != null ||
+          turn.summary != null ||
           turn.answer.trim().isEmpty) {
         continue;
       }
@@ -329,6 +387,8 @@ class Conversations extends ChangeNotifier {
     if (!_closed) notifyListeners();
   }
 
+  late final services = SharedServices(this);
+  late final execution = ExecutionLocation(this);
   late final agents = AgentSettings(this);
   late final replica = ConversationReplica(this);
   final DatabaseFactory? factory;
@@ -343,6 +403,7 @@ class Conversations extends ChangeNotifier {
     current.route = agent == null
         ? null
         : {...agent, 'id': id, 'profile': agent['model']};
+    execution.configure(current);
     if (agent?['tools'] != true) {
       current.target = '';
       current.filePeers = [];
@@ -358,6 +419,7 @@ class Conversations extends ChangeNotifier {
         find(id) == null) {
       return false;
     }
+    current.sharedModel = null;
     current.profileId = id;
     if (current.route != null) {
       current.route = {...current.route!, 'profile': id, 'model': id};
@@ -369,6 +431,7 @@ class Conversations extends ChangeNotifier {
   void useAgent(Json route) {
     create(profile: route['profile'] ?? '');
     current.route = route;
+    execution.configure(current);
     save();
   }
 
@@ -391,8 +454,13 @@ class Conversations extends ChangeNotifier {
   ) async {
     final mesh = agents.mesh;
     final peer = mesh.online[route['peer']];
-    if (peer == null) {
-      _fail(turn, '远端离线，请重新连接');
+    if (peer == null ||
+        route['service'] != null &&
+            !services
+                .available('model', peer: peer.id)
+                .any((v) => v['id'] == route['service'])) {
+      _fail(turn, '模型服务不可用，请重新选择');
+      _finish();
       return;
     }
     _remotePeer = peer;
@@ -402,8 +470,12 @@ class Conversations extends ChangeNotifier {
         'op': 'start',
         'prompt': turn.analysisInput ?? turn.memoryPrompt ?? turn.question,
         'history': history,
-        'id': route['id'],
-        'rev': route['rev'],
+        if (route['service'] != null)
+          'service': route['service']
+        else ...{
+          'id': route['id'],
+          'rev': route['rev'],
+        },
         'system': route['system'] ?? '',
       });
       _ticket = r['ticket'] as String;
@@ -562,7 +634,17 @@ class Conversations extends ChangeNotifier {
       ? 3
       : 5;
   Profile? find(String id) => profiles.where((m) => m.id == id).firstOrNull;
-  Profile? get selected => current.route?['peer'] != null
+  Profile? get selected =>
+      execution.remote(current) && current.remoteLabel != null
+      ? Profile(current.remoteLabel!, Profile.ompUrl, 'remote', id: 'remote')
+      : current.sharedModel != null && !execution.remote(current)
+      ? Profile(
+          services.title(current.sharedModel!),
+          Profile.ompUrl,
+          'shared',
+          id: 'service/${current.sharedModel!['id']}',
+        )
+      : current.route?['peer'] != null
       ? Profile(current.route!['label'], Profile.ompUrl, 'remote', id: 'remote')
       : find(current.profileId);
 
@@ -595,6 +677,7 @@ class Conversations extends ChangeNotifier {
           'profile': preferred['model'],
         };
         current.profileId = preferred['model'];
+        execution.configure(current);
       }
       _store = store;
     } catch (_) {
@@ -602,6 +685,7 @@ class Conversations extends ChangeNotifier {
       warning = '本地记录打开失败，原文件已保留。当前仅使用内存。';
     } finally {
       loading = false;
+      if (!_closed && warning == null) execution.resume();
       if (!_closed) notifyListeners();
     }
   }
@@ -669,6 +753,7 @@ class Conversations extends ChangeNotifier {
 
   void open(Topic t) {
     current = t;
+    execution.bind(t);
     save();
   }
 
@@ -852,6 +937,28 @@ class Conversations extends ChangeNotifier {
     await save();
   }
 
+  Json chatRequest(
+    Profile profile,
+    String secret,
+    String question,
+    List history,
+    Json? agent, {
+    String target = '',
+    List<String>? devices,
+  }) => {
+    'action': 'start',
+    'peer': target,
+    'tool': target.isNotEmpty,
+    'prompt': question,
+    'context': {
+      'model': modelArgs(profile, secret),
+      if (agent != null)
+        'system': ExecutionLocation.render(agent['system'] ?? ''),
+      'history': history,
+      ...tools.route(target, devices),
+    },
+  };
+
   Future<void> send(
     String text,
     AgentPort? remote, {
@@ -859,9 +966,12 @@ class Conversations extends ChangeNotifier {
     List<String>? devices,
     String? analysisInput,
     bool plainOnly = false,
+    ExecutionPick? runAt,
   }) async {
     final t = current;
-    final profile = selected;
+    final profile = runAt == null
+        ? selected
+        : Profile(runAt.offer['model'], Profile.ompUrl, 'remote');
     if (active != null || loading || profile == null || text.trim().isEmpty) {
       return;
     }
@@ -869,7 +979,8 @@ class Conversations extends ChangeNotifier {
     if (devices != null && tools.access(ToolSpec.devices) == Access.deny) {
       return;
     }
-    final route = t.route;
+    final remoteExecution = runAt != null || execution.remote(t);
+    final route = t.modelRoute;
     if (route != null &&
         (devices != null || t.target.isNotEmpty && !plainOnly) &&
         (route['peer'] != null || route['tools'] != true)) {
@@ -884,15 +995,23 @@ class Conversations extends ChangeNotifier {
     final history = devices == null && analysisInput == null
         ? t.history(
             before: replacing,
-            limit: route?['peer'] != null ? Topic.remoteHistoryLimit : 4096,
-            budget: route?['peer'] != null ? 65536 : profile.window - 32768,
+            limit: remoteExecution || route?['peer'] != null
+                ? Topic.remoteHistoryLimit
+                : 4096,
+            budget: remoteExecution || route?['peer'] != null
+                ? 65536
+                : profile.window - 32768,
           )
         : <List<String>>[];
     final turn = Turn(
       text.trim(),
       devices == null && !plainOnly ? t.target : '',
     );
-    if (analysisInput == null && devices == null && t.target.isEmpty) {
+    if (!remoteExecution &&
+        t.sharedModel == null &&
+        analysisInput == null &&
+        devices == null &&
+        t.target.isEmpty) {
       turn.memoryPrompt = replica.withMemory(turn.question, before: replacing);
     }
     if (analysisInput != null) {
@@ -904,12 +1023,40 @@ class Conversations extends ChangeNotifier {
     if (replacing == null && devices == null && analysisInput == null) {
       t.draft = '';
     }
+    execution.stamp(t, turn);
+    if (runAt != null) {
+      final String resource = runAt.offer['id'];
+      turn.origin!.addAll({
+        'executor': runAt.peer!.id,
+        'executorName': runAt.peer!.name,
+        'modelName': runAt.offer['model'],
+        'model': resource,
+        if (resource.startsWith('a:')) ...{
+          'agent': resource,
+          'agentName': runAt.offer['label'],
+        },
+      });
+      turn.origin!.remove('modelPeer');
+    }
     t.append(turn, replacing: replacing);
     topics
       ..remove(t)
       ..insert(0, t);
     active = t;
     _saveLocal(replacing == null && turn.tool.isEmpty ? t : null);
+    if (remoteExecution) {
+      try {
+        await execution.submit(
+          t,
+          turn,
+          history,
+          expectedStamp: runAt?.offer['stamp'],
+        );
+      } finally {
+        if (active == t) _finish();
+      }
+      return;
+    }
     if (route?['peer'] != null) {
       await _invoke(t, turn, route!, history);
       return;
@@ -928,18 +1075,17 @@ class Conversations extends ChangeNotifier {
       final port = turn.target.isEmpty
           ? (plain ?? (_native ??= NativeAgent.open()))
           : remote!;
-      if (!port.agent({
-        'action': 'start',
-        'peer': turn.target,
-        'tool': turn.target.isNotEmpty,
-        'prompt': turn.analysisInput ?? turn.memoryPrompt ?? turn.question,
-        'context': {
-          'model': modelArgs(profile, secret),
-          if (route != null) 'system': route['system'] ?? '',
-          'history': history,
-          ...tools.route(turn.target, devices),
-        },
-      })) {
+      if (!port.agent(
+        chatRequest(
+          profile,
+          secret,
+          turn.analysisInput ?? turn.memoryPrompt ?? turn.question,
+          history,
+          route,
+          target: turn.target,
+          devices: devices,
+        ),
+      )) {
         _fail(turn, '请求未启动，请检查模型配置和设备连接');
         return;
       }
@@ -1002,6 +1148,7 @@ class Conversations extends ChangeNotifier {
       ..toolName = ToolSpec.tasks.id
       ..tool = 'pending'
       ..status = 'thinking';
+    execution.stamp(current, t);
     current.append(t, replacing: replacing);
     if (replacing == null) current.draft = '';
     topics
@@ -1015,6 +1162,18 @@ class Conversations extends ChangeNotifier {
 
   void finishTask() {
     cancelTask = null;
+    final m = active?.messages.lastOrNull;
+    if (m != null &&
+        m.status == 'complete' &&
+        m.tool.isNotEmpty &&
+        m.result?['notice'] != true &&
+        m.result?['clipboard'] != true) {
+      m.summary = m.result?['listedPeers'] != null
+          ? '设备查询已完成'
+          : m.result?['job'] != null
+          ? '文件操作已完成'
+          : '设备操作已完成';
+    }
     _finish();
   }
 
@@ -1028,6 +1187,7 @@ class Conversations extends ChangeNotifier {
       fileRun!.cancel();
       return;
     }
+    if (execution.cancel()) return;
     if (_remotePeer != null) {
       _remoteCancelled = true;
       return;
@@ -1045,6 +1205,7 @@ class Conversations extends ChangeNotifier {
     _closed = true;
     _timer?.cancel();
     cancel();
+    execution.close();
     agents.mesh.stop();
     _native?.close();
     unawaited(

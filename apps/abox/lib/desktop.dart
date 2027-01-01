@@ -3,35 +3,76 @@ part of 'workspace.dart';
 const _layoutChannel = MethodChannel('abox/share');
 
 extension _Desktop on _WorkspaceState {
+  double panelLeft(Size screen) => folded && tab == 0
+      ? 0.0
+      : leftWidth.clamp(
+          218.0,
+          screen.width < 1080
+              ? 236.0
+              : screen.width < 1350
+              ? 244.0
+              : 310.0,
+        );
+  double panelRight(Size screen) =>
+      rightWidth.clamp(292.0, (screen.width * .282).clamp(318.0, 464.0));
+  bool splitPreview(Size screen) =>
+      wide &&
+      tab == 0 &&
+      screen.width >= 1170 &&
+      screen.width - panelLeft(screen) - panelRight(screen) >= 494;
+
+  Future<File> _windowsLayout() async =>
+      File('${await Lan.dataDirectory()}/workspace-layout.json');
   Future<void> restoreLayout() async {
     try {
-      final data = await _layoutChannel.invokeMapMethod<String, dynamic>(
-        'workspaceLayout',
-      );
-      if (!mounted || data == null) return;
-      leftWidth = (data['left'] as num?)?.toDouble() ?? 248;
-      rightWidth = (data['right'] as num?)?.toDouble() ?? 300;
+      final data = Platform.isWindows
+          ? jsonDecode(await (await _windowsLayout()).readAsString())
+          : await _layoutChannel.invokeMapMethod<String, dynamic>(
+              'workspaceLayout',
+            );
+      if (!mounted || data is! Map<String, dynamic>) return;
+      double dimension(String field, double fallback) {
+        final n = data[field];
+        return n is num && n.isFinite ? n.toDouble() : fallback;
+      }
+
+      leftWidth = dimension('left', 248);
+      rightWidth = dimension('right', 396);
       folded = data['folded'] == true;
       hideRight = data['hidden'] == true;
       redraw();
+    } on FileSystemException {
+      return;
+    } on FormatException {
+      return;
     } on MissingPluginException {
       return;
     }
   }
 
   Future<void> saveLayout() async {
-    if (Platform.isMacOS && libraryPath.isNotEmpty) {
-      await _layoutChannel.invokeMethod('workspaceLayout', {
-        'left': leftWidth,
-        'right': rightWidth,
-        'folded': folded,
-        'hidden': hideRight,
-      });
+    if (libraryPath.isEmpty) return;
+    final layout = {
+      'left': leftWidth,
+      'right': rightWidth,
+      'folded': folded,
+      'hidden': hideRight,
+    };
+    if (Platform.isMacOS) {
+      await _layoutChannel.invokeMethod('workspaceLayout', layout);
+    } else if (Platform.isWindows) {
+      try {
+        final file = await _windowsLayout();
+        await file.parent.create(recursive: true);
+        await file.writeAsString(jsonEncode(layout));
+      } on FileSystemException {
+        return;
+      }
     }
   }
 
   Widget splitter(bool left) {
-    if (left && folded) return const VerticalDivider(width: 1);
+    if (left && folded && tab == 0) return const VerticalDivider(width: 1);
     return MouseRegion(
       cursor: SystemMouseCursors.resizeColumn,
       child: GestureDetector(
@@ -46,8 +87,8 @@ extension _Desktop on _WorkspaceState {
             );
           } else {
             rightWidth = (rightWidth - delta).clamp(
-              268.0,
-              (width - (folded ? 66 : leftWidth) - 500).clamp(268.0, 370.0),
+              292.0,
+              (width - (folded ? 66 : leftWidth) - 500).clamp(292.0, 464.0),
             );
           }
           redraw();
@@ -57,7 +98,7 @@ extension _Desktop on _WorkspaceState {
           if (left) {
             leftWidth = 248;
           } else {
-            rightWidth = 300;
+            rightWidth = 396;
           }
           redraw();
           saveLayout();
@@ -106,128 +147,356 @@ extension _Desktop on _WorkspaceState {
     }
   }
 
-  Widget desktopNav() {
-    Widget link(
-      String label,
-      IconData icon,
-      VoidCallback run, {
-      bool active = false,
-      Widget? end,
-    }) => Tooltip(
-      message: label,
-      child: ListTile(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        dense: true,
-        minTileHeight: 43,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-        selected: active,
-        selectedTileColor: colors.primaryContainer,
-        leading: Icon(icon, size: 20),
-        title: Text(
-          label,
-          style: TextStyle(
-            fontSize: 14,
-            fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-          ),
-        ),
-        trailing: end,
-        onTap: run,
-      ),
-    );
+  Widget desktopBar(double width) {
     final tasks = widget.directories?.tasks;
+    final small = width < 1160;
+    final active = tab == 1 || tab == 2 || tab == 5 ? 4 : tab;
+    final size = MediaQuery.sizeOf(context);
     return Material(
-      color: colors.surfaceContainerLow,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: Column(
+      color: colors.surface,
+      child: Container(
+        height: size.height < 890 ? 54 : 62,
+        padding: const EdgeInsets.only(right: 16),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: colors.outlineVariant)),
+        ),
+        child: Row(
           children: [
             SizedBox(
-              height: 70,
+              width: small ? 170 : 234,
               child: Row(
                 children: [
-                  const SizedBox(width: 10),
-                  Image.asset('assets/logo.png', width: 28),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 21),
+                  Image.asset('assets/logo.png', width: 27),
+                  const SizedBox(width: 9),
                   const Text(
                     'ABox',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                  ),
-                  const Spacer(),
-                  IconButton(
-                    tooltip: '新建对话',
-                    onPressed: book.loading ? null : () => create(),
-                    icon: const Icon(Icons.edit_square, size: 20),
+                    style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
                   ),
                 ],
               ),
             ),
-            Material(
-              color: colors.surface,
-              borderRadius: BorderRadius.circular(10),
-              child: link(
-                '搜索全部',
-                Icons.search,
-                findItems,
-                active: tab == 7,
-                end: Text(
-                  Platform.isMacOS ? '⌘ K' : 'Ctrl K',
-                  style: Theme.of(context).textTheme.bodySmall,
+            for (final n in _WorkspaceState.mainTabs)
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: small ? 2 : 8),
+                child: Tooltip(
+                  message: n == 6 ? '任务' : _WorkspaceState.labels[n],
+                  child: InkWell(
+                    onTap: () => go(n),
+                    child: Container(
+                      width: small ? 76 : 86,
+                      height: double.infinity,
+                      decoration: BoxDecoration(
+                        border: Border(
+                          bottom: BorderSide(
+                            width: 3,
+                            color: active == n
+                                ? colors.primary
+                                : Colors.transparent,
+                          ),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Badge(
+                            isLabelVisible:
+                                n == 6 &&
+                                (hasOpenRequest ||
+                                    waiting ||
+                                    widget.inbox?.jobs.isNotEmpty == true ||
+                                    widget.transfers.any((t) => t.active)),
+                            child: Icon(
+                              _WorkspaceState.glyphs[n],
+                              size: 19,
+                              color: active == n
+                                  ? colors.primary
+                                  : colors.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            n == 6 ? '任务' : _WorkspaceState.labels[n],
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: active == n
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: active == n
+                                  ? colors.primary
+                                  : colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 12),
-            for (final n in _WorkspaceState.mainTabs)
-              link(
-                n == 6 ? '任务' : _WorkspaceState.labels[n],
-                _WorkspaceState.glyphs[n],
-                () => go(n),
-                active: n == tab || n == 4 && [1, 2, 5].contains(tab),
-                end:
-                    n == 6 && (waiting || widget.inbox?.jobs.isNotEmpty == true)
-                    ? const Badge()
-                    : null,
-              ),
-            const Divider(height: 24),
-            Expanded(
-              child: switch (tab) {
-                0 => topicList(),
-                4 => ListView(children: [devicePanel()]),
-                1 => ListView(children: [...peerList()]),
-                _ => ListView(
-                  children: [
-                    link(
-                      '收件箱',
-                      Icons.inbox_outlined,
-                      () => go(5),
-                      active: tab == 5,
+            const Spacer(),
+            Tooltip(
+              message: '搜索全部',
+              child: SizedBox(
+                width: small ? 180 : width * .18,
+                height: 34,
+                child: TextButton(
+                  onPressed: findItems,
+                  style: TextButton.styleFrom(
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
                     ),
-                    link('活动记录', Icons.history, () => go(2), active: tab == 2),
-                    if (tasks != null) ...[
-                      link(
-                        '自动化',
-                        Icons.auto_awesome_motion_outlined,
-                        () => openAutomation(context, tasks),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    backgroundColor: colors.surfaceContainerLow,
+                    foregroundColor: colors.onSurfaceVariant,
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.search, size: 18),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text('搜索全部', style: TextStyle(fontSize: 13)),
                       ),
-                      link(
-                        '消息中心',
-                        Icons.notifications_none,
-                        () => openAutomation(context, tasks, tab: 4),
+                      Text(
+                        Platform.isMacOS ? '⌘ K' : 'Ctrl K',
+                        style: const TextStyle(fontSize: 12),
                       ),
                     ],
-                    link('权限审批中心', Icons.verified_user_outlined, center),
-                  ],
+                  ),
                 ),
-              },
+              ),
             ),
-            const Divider(),
-
-            link('设置', Icons.tune, desktopSettings, active: tab == 3),
-            local(),
+            const SizedBox(width: 12),
+            if (tasks != null)
+              ListenableBuilder(
+                listenable: tasks,
+                builder: (_, _) => IconButton(
+                  tooltip: '消息中心',
+                  onPressed: () => openAutomation(context, tasks, tab: 4),
+                  icon: Badge(
+                    isLabelVisible: tasks.dispatch.attention > 0,
+                    child: const Icon(Icons.notifications_none, size: 20),
+                  ),
+                ),
+              ),
+            themeButton(),
+            const SizedBox(height: 18, child: VerticalDivider(width: 18)),
+            IconButton(
+              tooltip: '设置',
+              onPressed: desktopSettings,
+              icon: const Icon(Icons.tune, size: 20),
+            ),
           ],
         ),
       ),
     );
   }
+
+  Widget desktopNav() {
+    Widget link(String label, IconData icon, VoidCallback run) => Tooltip(
+      message: label,
+      child: ListTile(
+        dense: true,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+        leading: Icon(icon, size: 19),
+        title: Text(label, style: const TextStyle(fontSize: 14)),
+        onTap: run,
+      ),
+    );
+    final tasks = widget.directories?.tasks;
+    final online = book.info.ranked(
+      widget.peers.where((p) => p.connected && p.trusted),
+    );
+    final height = MediaQuery.sizeOf(context).height;
+    return Material(
+      color: colors.surfaceContainerLow,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(13, 17, 13, 0),
+        child: Column(
+          children: [
+            if (tab == 0) ...[
+              Tooltip(
+                message: '新建对话',
+                child: OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(0, 40),
+                    backgroundColor: colors.surface,
+                    foregroundColor: colors.onSurface,
+                    side: BorderSide(color: colors.outlineVariant),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                  onPressed: book.loading ? null : () => create(),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.add, size: 18),
+                      const SizedBox(width: 8),
+                      const Text('新建对话'),
+                      const Spacer(),
+                      Text(
+                        Platform.isMacOS ? '⌘ N' : 'Ctrl N',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(child: topicList()),
+              const Divider(height: 12),
+              Row(
+                children: [
+                  const SizedBox(width: 10),
+                  Text(
+                    '在线设备  ${online.length}',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    tooltip: '管理设备',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => go(4),
+                    icon: const Icon(Icons.chevron_right, size: 17),
+                  ),
+                ],
+              ),
+              if (online.isEmpty)
+                link('连接设备', Icons.add, () => go(4))
+              else
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: (height * .26).clamp(105, 280),
+                  ),
+                  child: ListView(
+                    shrinkWrap: true,
+                    padding: EdgeInsets.zero,
+                    children: [for (final p in online) deviceRow(p)],
+                  ),
+                ),
+            ] else
+              Expanded(
+                child: switch (tab) {
+                  1 => ListView(children: [...peerList()]),
+                  4 => ListView(children: [devicePanel()]),
+                  _ => ListView(
+                    children: [
+                      link('收件箱', Icons.inbox_outlined, () => go(5)),
+                      link('活动记录', Icons.history, () => go(2)),
+                      if (tasks != null)
+                        link(
+                          '自动化',
+                          Icons.auto_awesome_motion_outlined,
+                          () => openAutomation(context, tasks),
+                        ),
+                      link('权限审批中心', Icons.verified_user_outlined, center),
+                    ],
+                  ),
+                },
+              ),
+            const Divider(height: 14),
+            local(),
+            const SizedBox(height: 5),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget deviceRow(Peer p) => DropCard(
+    peer: p,
+    child: DragTarget<ResultFile>(
+      onWillAcceptWithDetails: (d) => canSendResult(d.data, p),
+      onAcceptWithDetails: (d) => sendResult(d.data, p),
+      builder: (_, hover, _) => GestureDetector(
+        onSecondaryTapDown: (e) => peerMenu(p, e.globalPosition),
+        child: _DeviceShortcuts(
+          selected: current.target == p.id,
+          key: ValueKey(p.id),
+          tile: ListTile(
+            key: ValueKey('target-${p.id}'),
+            dense: true,
+            minTileHeight: 42,
+            minLeadingWidth: 18,
+            selected: current.target == p.id || hover.isNotEmpty,
+            selectedTileColor: colors.primaryContainer,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+            horizontalTitleGap: 11,
+            leading: Badge(
+              backgroundColor: const Color(0xff29b187),
+              alignment: Alignment.bottomRight,
+              child: Icon(_deviceIcon(p), size: 19),
+            ),
+            title: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    p.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13.5),
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  p.suffix,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            onTap: () => setTarget(p.id),
+          ),
+          actions: Row(
+            children: [
+              for (final (text, run) in <(String, VoidCallback?)>[
+                ('发送', widget.busy ? null : () => widget.onSend(p)),
+                (
+                  '文件',
+                  widget.directories == null
+                      ? null
+                      : () => openPeer(p, files: true),
+                ),
+                (
+                  '剪贴板',
+                  widget.clips == null || widget.clips!.pending
+                      ? null
+                      : () => widget.clips!.fetch(p.id),
+                ),
+              ])
+                Expanded(
+                  child: TextButton(
+                    onPressed: run,
+                    style: TextButton.styleFrom(
+                      padding: EdgeInsets.zero,
+                      minimumSize: const Size(0, 30),
+                    ),
+                    child: Text(text, style: const TextStyle(fontSize: 12)),
+                  ),
+                ),
+              if (widget.onRename != null)
+                IconButton(
+                  tooltip: '修改设备备注',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.edit_outlined, size: 15),
+                  onPressed: () => rename(p),
+                ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
 
   Future<void> peerMenu(Peer p, Offset position) async {
     final action = await showMenu<String>(
@@ -278,9 +547,6 @@ extension _Desktop on _WorkspaceState {
   }
 
   Widget inspector() {
-    final online = book.info.ranked(
-      widget.peers.where((p) => p.connected && p.trusted),
-    );
     final q = widget.inbox;
     final jobs =
         q?.jobs
@@ -324,143 +590,14 @@ extension _Desktop on _WorkspaceState {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(18, 15, 18, 24),
         children: [
-          group('在线设备 · ${online.length}', 4),
-          for (final p in online)
-            DropCard(
-              peer: p,
-              child: GestureDetector(
-                onSecondaryTapDown: (e) => peerMenu(p, e.globalPosition),
-                child: Column(
-                  children: [
-                    _DeviceShortcuts(
-                      key: ValueKey(p.id),
-                      tile: ListTile(
-                        key: ValueKey('target-${p.id}'),
-                        selected: current.target == p.id,
-                        selectedTileColor: colors.primaryContainer,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 4,
-                        ),
-                        horizontalTitleGap: 11,
-                        leading: Badge(
-                          backgroundColor: colors.primary,
-                          alignment: Alignment.bottomRight,
-                          child: Container(
-                            width: 36,
-                            height: 42,
-                            decoration: BoxDecoration(
-                              color: colors.surfaceContainerHigh,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Icon(_deviceIcon(p), size: 22),
-                          ),
-                        ),
-                        title: DeviceLabel(
-                          p.cardName,
-                          style: const TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        subtitle: Text(
-                          [
-                            if (p.info != null)
-                              '${p.info!.platform} ${p.info!.system}',
-                            switch (p.path) {
-                              'relay' => '中继',
-                              'lan' => '局域网',
-                              'internet' || 'direct' => '直连',
-                              _ => '在线',
-                            },
-                          ].join(' · '),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                        trailing: widget.onRename == null
-                            ? null
-                            : IconButton(
-                                tooltip: '修改设备备注',
-                                visualDensity: VisualDensity.compact,
-                                icon: const Icon(Icons.edit_square, size: 16),
-                                onPressed: () => rename(p),
-                              ),
-                        onTap: () => setTarget(p.id),
-                      ),
-                      actions: Row(
-                        children: [
-                          for (final (label, icon, action)
-                              in <(String, IconData, VoidCallback?)>[
-                                (
-                                  '发送',
-                                  Icons.send_outlined,
-                                  widget.busy ? null : () => widget.onSend(p),
-                                ),
-                                (
-                                  '文件',
-                                  Icons.folder_open_outlined,
-                                  widget.directories == null
-                                      ? null
-                                      : () => openPeer(p, files: true),
-                                ),
-                                (
-                                  '剪贴板',
-                                  Icons.content_copy,
-                                  widget.clips == null || widget.clips!.pending
-                                      ? null
-                                      : () => widget.clips!.fetch(p.id),
-                                ),
-                              ])
-                            Expanded(
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 2,
-                                ),
-                                child: TextButton(
-                                  onPressed: action,
-                                  style: TextButton.styleFrom(
-                                    padding: EdgeInsets.zero,
-                                    minimumSize: const Size(0, 34),
-                                    backgroundColor: colors.surfaceContainer,
-                                  ),
-                                  child: Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      Icon(icon, size: 14),
-                                      const SizedBox(width: 4),
-                                      Flexible(
-                                        child: Text(
-                                          label,
-                                          style: const TextStyle(fontSize: 12),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    if (widget.clips?.peer == p.id &&
-                        widget.clips!.status.isNotEmpty)
-                      note(widget.clips!.status),
-                    const SizedBox(height: 6),
-                  ],
-                ),
-              ),
-            ),
-          if (online.isEmpty)
-            OutlinedButton.icon(
-              onPressed: () => go(4),
-              icon: const Icon(Icons.add),
-              label: const Text('连接设备'),
-            ),
+          for (final row
+              in book.execution.actions.values
+                  .toList()
+                  .reversed
+                  .where((r) => !RemoteActions.terminal.contains(r['state']))
+                  .take(2))
+            RemoteActionTile(book.execution, row),
           if (waiting || jobs.isNotEmpty || live.isNotEmpty) ...[
-            const Divider(height: 30),
             group('当前任务', 6),
           ],
           if (waiting)
@@ -479,7 +616,6 @@ extension _Desktop on _WorkspaceState {
                       live.isEmpty &&
                       (engine.active != null ||
                           engine.dispatch.attention > 0)) ...[
-                    const Divider(height: 30),
                     group('当前任务', 6),
                   ],
                   if (engine.active != null)
@@ -548,7 +684,16 @@ extension _Desktop on _WorkspaceState {
               onTap: () => go(6),
             ),
 
-          const Divider(height: 30),
+          if (waiting || jobs.isNotEmpty || live.isNotEmpty)
+            const Divider(height: 30)
+          else if (engine != null)
+            ListenableBuilder(
+              listenable: engine,
+              builder: (_, _) =>
+                  engine.active != null || engine.dispatch.attention > 0
+                  ? const Divider(height: 30)
+                  : const SizedBox.shrink(),
+            ),
           group('最近接收', 5),
           for (final v in recent)
             ListTile(
@@ -595,9 +740,11 @@ extension _Desktop on _WorkspaceState {
 class _DeviceShortcuts extends StatefulWidget {
   const _DeviceShortcuts({
     super.key,
+    required this.selected,
     required this.tile,
     required this.actions,
   });
+  final bool selected;
   final Widget tile, actions;
   @override
   State<_DeviceShortcuts> createState() => _DeviceShortcutsState();
@@ -615,7 +762,10 @@ class _DeviceShortcutsState extends State<_DeviceShortcuts> {
         if (mounted) setState(() => focused = v);
       },
       child: Column(
-        children: [widget.tile, if (hover || focused) widget.actions],
+        children: [
+          widget.tile,
+          if (widget.selected || hover || focused) widget.actions,
+        ],
       ),
     ),
   );

@@ -623,7 +623,7 @@ class FileTasks extends ChangeNotifier {
           planner = FilePlanRun(book, []);
           proposal = await planner!.modelPlan(
             profile,
-            route,
+            book.current.modelRoute,
             task: TaskPlan.prompt(instruction ?? question),
           );
           if ((proposal['steps'] as List).any(

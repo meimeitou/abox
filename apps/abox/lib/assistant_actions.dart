@@ -85,6 +85,8 @@ extension _AssistantActions on _WorkspaceState {
         r'^(请|帮我)?(记住|创建自动化|新建自动化|自动化|创建工作流)|(?:每小时|每天|每日|每晚|每早|每周|每星期|每月|连接时|上线|变化|新增|充电时|[Ww]i-?[Ff]i|无线局域网).*(?:备份|整理|归档|查重|摘要|收集|清单|分类|下载)',
       ).hasMatch(text);
   bool canRunLocally(String text) =>
+      current.automatic ||
+      executionCommand(text) != null ||
       automationCommand(text) ||
       classifyAsk(
             text,
@@ -395,7 +397,106 @@ extension _AssistantActions on _WorkspaceState {
   }) async {
     if (book.active != null || book.loading || text.trim().isEmpty) return;
     final topic = current;
+    if (book.execution.remote(topic)) {
+      if (retry != null || reference != null) {
+        notice('请在执行设备查看原任务');
+        return;
+      }
+      if (book.selected == null) {
+        await chooseExecution();
+        return;
+      }
+      await book.send(text, null, plainOnly: true);
+      return;
+    }
+    final instruction = OpenInstruction.parse(text);
+    if (instruction != null &&
+        topic.autoTools &&
+        retry == null &&
+        reference == null) {
+      final service = widget.directories;
+      if (service == null) {
+        notice('请先连接设备');
+        return;
+      }
+      if (topic.route != null && topic.route?['tools'] != true) {
+        notice('当前智能体未开启工具');
+        return;
+      }
+      var stopped = false;
+      final turn = book.beginTask(text, () {
+        stopped = true;
+      });
+      void check() {
+        if (stopped || !mounted || book.active != topic) throw '操作已停止';
+      }
+
+      try {
+        turn.answer = await service.openOnDevice(
+          instruction,
+          book.execution.self,
+          turn.id,
+          topic.target,
+          check,
+          (m) {
+            check();
+            turn.answer = m;
+            book.refreshAgents();
+          },
+        );
+        turn.status = 'complete';
+        turn.tool = 'complete';
+        turn.summary = '跨设备操作 · 已结束';
+      } catch (e) {
+        turn.status = 'error';
+        turn.error = e is String ? e : '操作中断，请核对任务';
+      } finally {
+        book.finishTask();
+      }
+      return;
+    }
+    if (topic.agentId != null && topic.route == null) {
+      notice('请先同步智能体或选择其他智能体');
+      return;
+    }
     final svc = widget.directories;
+    if (topic.autoTools &&
+        topic.filePeers.isEmpty &&
+        topic.target.isEmpty &&
+        classifyAsk(text) != AskKind.chat &&
+        !asksForDeviceList(text) &&
+        !deviceReference(text) &&
+        !choosePeers(text, widget.peers).named) {
+      final scoped = book.execution.scoped(text, topic.route);
+      if (scoped != text) {
+        if (scoped.contains('@${book.execution.self}')) {
+          if (svc == null) {
+            notice('请先开启设备连接');
+            return;
+          }
+          final turn = book.beginTask(text, () {});
+          try {
+            turn.answer =
+                await svc.executeTools(
+                  book.execution.self,
+                  scoped,
+                  topic.route,
+                  () {},
+                ) ??
+                '请明确指定操作';
+            turn.status = 'complete';
+            turn.tool = 'complete';
+          } catch (_) {
+            turn.status = 'error';
+            turn.error = '设备操作失败';
+          } finally {
+            book.finishTask();
+          }
+          return;
+        }
+        text = scoped;
+      }
+    }
     final previous = topic.messages.reversed
         .where((t) => t.result?['job'] != null)
         .firstOrNull;
@@ -1053,32 +1154,34 @@ extension _AssistantActions on _WorkspaceState {
     }
   }
 
-  Future<void> forwardLocal(List<Transfer> files) async {
+  Future<void> forwardLocal(List<Transfer> files, {Peer? destination}) async {
     final q = widget.inbox, lan = widget.lan;
     if (files.isEmpty || files.length > 100 || q == null || lan == null) {
       notice('请连接设备，一次最多转发 100 项');
       return;
     }
     final candidates = widget.peers.where((p) => p.trusted).toList();
-    final id = await pickOne<String>(
-      context,
-      '转发到',
-      [
-        if (candidates.length > 1)
-          const PickItem('*', '选择多台设备', Icons.devices_outlined),
-        for (final p in candidates)
-          PickItem(
-            p.id,
-            p.name,
-            _deviceIcon(p),
-            online: p.connected,
-            detail: '${p.suffix} · ${p.connected ? p.cardStatus : "上线后发送"}',
+    final id =
+        destination?.id ??
+        await pickOne<String>(
+          context,
+          '转发到',
+          [
+            if (candidates.length > 1)
+              const PickItem('*', '选择多台设备', Icons.devices_outlined),
+            for (final p in candidates)
+              PickItem(
+                p.id,
+                p.name,
+                _deviceIcon(p),
+                online: p.connected,
+                detail: '${p.suffix} · ${p.connected ? p.cardStatus : "上线后发送"}',
+              ),
+          ],
+          before: Text(
+            '${files.length} 个文件${q.internetEnabled ? " · 可能消耗蜂窝流量" : ""}',
           ),
-      ],
-      before: Text(
-        '${files.length} 个文件${q.internetEnabled ? " · 可能消耗蜂窝流量" : ""}',
-      ),
-    );
+        );
     if (!mounted || id == null || lan != widget.lan) return;
     final recipients = <String>{};
     if (id == '*') {
@@ -1296,6 +1399,8 @@ extension _AssistantActions on _WorkspaceState {
             }
             final changes = Map<String, String>.from(j['replacements'] ?? {});
             return ResultCard(
+              inspect: wide ? inspectResult : null,
+              focused: wide && !hideRight ? previewFile : null,
               saved: saved,
               openSaved: openRecent,
               locate: () => go(5),

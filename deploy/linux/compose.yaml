@@ -1,0 +1,13 @@
+services:
+  abox:
+    build: .
+    restart: unless-stopped
+    user: "${ABOX_UID:-1000}:${ABOX_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "17890:17890/udp"
+    volumes:
+      - ./data:/data
+      - ./shared:/shared:ro

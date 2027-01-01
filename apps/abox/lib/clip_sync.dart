@@ -5,7 +5,7 @@ part of 'clipboard.dart';
 class ClipSync {
   ClipSync(this.book);
   final Conversations book;
-  static const channel = MethodChannel('abox/clipboard');
+  static final channel = ClipboardController._native;
   Lan? lan;
   int? _version;
   String? _last;

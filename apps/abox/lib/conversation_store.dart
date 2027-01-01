@@ -15,7 +15,7 @@ const _schema = <String, String>{
   'providers': 'name TEXT NOT NULL,url TEXT NOT NULL,protocol TEXT NOT NULL,api_key TEXT',
   'models': "override_api TEXT,window_size INTEGER NOT NULL,provider TEXT NOT NULL REFERENCES providers(id),label TEXT NOT NULL,model TEXT NOT NULL,rank INTEGER NOT NULL",
   'conversations': 'title TEXT NOT NULL,profile TEXT NOT NULL,target TEXT NOT NULL,pinned INTEGER,custom INTEGER,rank INTEGER NOT NULL',
-  'messages': 'conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,parent TEXT,position INTEGER,preferred INTEGER,question TEXT NOT NULL,answer TEXT NOT NULL,target TEXT NOT NULL,status TEXT NOT NULL,time INTEGER,chunks INTEGER,error TEXT,first_ms INTEGER,elapsed_ms INTEGER,tokens INTEGER, output_tokens INTEGER',
+  'messages': 'conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,parent TEXT,position INTEGER,preferred INTEGER,question TEXT NOT NULL,answer TEXT NOT NULL,target TEXT NOT NULL,status TEXT NOT NULL,time INTEGER,chunks INTEGER,error TEXT,first_ms INTEGER,elapsed_ms INTEGER,tokens INTEGER, output_tokens INTEGER,provenance TEXT,summary TEXT',
   'tool_calls': 'message TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,name TEXT NOT NULL,status TEXT NOT NULL,result TEXT',
   'approvals': 'name TEXT NOT NULL,peer TEXT NOT NULL,outcome TEXT NOT NULL,time INTEGER NOT NULL',
   'permissions': 'policy TEXT NOT NULL',
@@ -42,9 +42,11 @@ class _StoredMessage {
       firstMs = row['first_ms'],
       elapsedMs = row['elapsed_ms'],
       tokens = row['tokens'],
+      provenance = row['provenance'],
+      summary = row['summary'],
       outputTokens = row['output_tokens'];
   final String conversation, question, answer, target, status;
-  final String? parent, error;
+  final String? parent, error, provenance, summary;
   final int? preferred,
       position,
       time,
@@ -57,6 +59,8 @@ class _StoredMessage {
   Turn restore(String id, Json? call) => Turn.read({
     'id': id,
     'parent': parent,
+    'origin': provenance == null ? null : jsonDecode(provenance!),
+    'summary': summary,
     'preferred': preferred == 1,
     'time': time,
     'question': question,
@@ -126,6 +130,16 @@ Future<_Snapshot> _rows(
     'data': jsonEncode({
       ...book.agents.data,
       'replica': book.replica.json,
+      'execution': book.execution.encode(),
+      'routing': {
+        for (final t in book.topics)
+          if (t.messages.isNotEmpty && (t.automatic || t.sharedModel != null))
+            t.id: {'automatic': t.automatic, 'shared': t.sharedModel},
+      },
+      'locations': {
+        for (final t in book.topics)
+          if (t.messages.isNotEmpty) t.id: t.location,
+      },
       'sharedThreads': {
         for (final t in book.topics)
           if (t.sharedThread != null) t.id: t.sharedThread,
@@ -225,6 +239,7 @@ Future<_Snapshot> _rows(
           old.question != m.question ||
           old.answer != m.answer ||
           old.target != m.target ||
+          old.summary != m.summary ||
           old.status != m.status ||
           old.chunks != m.chunks ||
           old.error != m.error ||
@@ -242,6 +257,8 @@ Future<_Snapshot> _rows(
           'answer': m.answer,
           'target': m.target,
           'status': m.status,
+          'provenance': m.origin == null ? null : jsonEncode(m.origin),
+          'summary': m.summary,
           'chunks': m.chunks,
           'error': m.error,
           'first_ms': m.firstMs,
@@ -291,7 +308,7 @@ class _FrameBudget {
 }
 
 class _ConversationStore {
-  static const schemaVersion = 8;
+  static const schemaVersion = 9;
   _ConversationStore(this.db);
   final Database db;
   _Rows previous = {};
@@ -309,10 +326,14 @@ class _ConversationStore {
         version: schemaVersion,
         onConfigure: (db) async {
           final version = await db.getVersion();
-          if (version != 0 && version != schemaVersion) {
+          if (version != 0 && version != 8 && version != schemaVersion) {
             throw const FormatException('不支持此数据库版本');
           }
           await db.execute('PRAGMA foreign_keys=ON');
+        },
+        onUpgrade: (db, old, _) async {
+          await db.execute('ALTER TABLE messages ADD COLUMN provenance TEXT');
+          await db.execute('ALTER TABLE messages ADD COLUMN summary TEXT');
         },
         onCreate: (db, _) async {
           for (final entry in _schema.entries) {
@@ -463,8 +484,14 @@ class _ConversationStore {
       final Json row = jsonDecode(config['data']);
       book.agents.restore(row);
       book.replica.restore(row['replica']);
+      book.execution.restore(row['execution']);
       for (final t in topics.values) {
         t.route = row['topics']?[t.id];
+        t.restoreLocation(row['locations']?[t.id]);
+        t.automatic = row['routing']?[t.id]?['automatic'] == true;
+        if (!book.execution.remote(t)) {
+          t.sharedModel = row['routing']?[t.id]?['shared'];
+        }
         t.sharedThread = row['sharedThreads']?[t.id];
         t.autoTools = row['chatOnly']?.contains(t.id) != true;
       }

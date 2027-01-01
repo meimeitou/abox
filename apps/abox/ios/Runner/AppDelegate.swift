@@ -178,6 +178,9 @@ private final class DocumentBridge: NSObject, UIImagePickerControllerDelegate, U
         call.method == "pickFolder" ? [.folder] : [.data], asCopy: false)
       picker.allowsMultipleSelection = batch
       present(picker)
+    case "openApp":
+      guard call.arguments as? String == "地图", let url = URL(string: "maps://") else { result(false); return }
+      UIApplication.shared.open(url, options: [:]) { result($0) }
     case "openLink":
       guard let value = call.arguments as? String, let url = URL(string: value),
             let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
@@ -186,7 +189,7 @@ private final class DocumentBridge: NSObject, UIImagePickerControllerDelegate, U
     case "openDocument":
       guard let args = call.arguments as? [String:String], let id = args["id"],
             id.utf8.count == 64, id.allSatisfy({ $0.isHexDigit }),
-            let ext = args["ext"], ["pdf","docx","xlsx","pptx","mp3","mp4","mov","m4a"].contains(ext)
+            let ext = args["ext"], ["png","jpg","jpeg","pdf","docx","xlsx","pptx","mp3","mp4","mov","m4a"].contains(ext)
             else { result(false); return }
       pending = result
       let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

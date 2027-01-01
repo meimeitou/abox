@@ -321,14 +321,21 @@ class ShareInbox extends ChangeNotifier {
     final done =
         outgoing.fold<int>(0, (n, j) => n + j.bytes) +
         incoming.fold<int>(0, (n, t) => n + t.done);
+    final hosting = !disconnected && service()?.book.execution.hosting == true;
     final taskActive = !disconnected && service()?.tasks.active != null;
     final active =
-        taskActive || waiting || outgoing.isNotEmpty || incoming.isNotEmpty;
+        hosting ||
+        taskActive ||
+        waiting ||
+        outgoing.isNotEmpty ||
+        incoming.isNotEmpty;
     final snapshot = {
       'active': active,
       'percent': total == 0 ? 0 : (100 * done ~/ total).clamp(0, 100),
       'label': waiting
           ? '网络中断，等待设备重新连接'
+          : hosting && outgoing.isEmpty && incoming.isEmpty
+          ? '正在执行远程对话'
           : taskActive && outgoing.isEmpty && incoming.isEmpty
           ? '文件任务执行中'
           : '发送 ${outgoing.length} · 接收 ${incoming.length} · ${sizeText(done)} / ${sizeText(total)}',
@@ -345,7 +352,7 @@ class ShareInbox extends ChangeNotifier {
         ],
     };
     final key = Platform.isAndroid
-        ? '$waiting/${snapshot['active']}/${snapshot['percent']}/${outgoing.length}/${incoming.length}/$total'
+        ? '$hosting/$waiting/${snapshot['active']}/${snapshot['percent']}/${outgoing.length}/${incoming.length}/$total'
         : jsonEncode(snapshot);
     unawaited(
       grant.publish(

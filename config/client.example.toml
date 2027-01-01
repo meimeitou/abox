@@ -1,3 +1,13 @@
-# 仅用于本机 TCP 可达性检查，不建立隧道。
-endpoint = "127.0.0.1:8080"
-interval_secs = 30
+# abox init generates a config using your own home directory.
+name = "Linux"
+state_dir = "/home/abox/.config/abox/state"
+listen_port = 17890
+receive = true # auto-accept files only from paired devices
+relay = "" # optional HTTPS relay authority, e.g. relay.example.org:18443
+relay_only = false
+
+# Prefer: abox share add PEER_ID docs /srv/abox-docs
+# [[shares]]
+# id = "docs"
+# path = "/srv/abox-docs"
+# peer = "replace-with-the-full-paired-device-id"

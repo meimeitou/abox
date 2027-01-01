@@ -142,8 +142,12 @@ class FilePlanRun {
           'op': 'start',
           if (!proposal) 'workspace': true,
           if (!proposal && task != null) 'workflow': true,
-          'id': route!['id'],
-          'rev': route['rev'],
+          if (route!['service'] != null)
+            'service': route['service']
+          else ...{
+            'id': route['id'],
+            'rev': route['rev'],
+          },
           'prompt': prompt,
           'history': [],
         });
@@ -249,7 +253,7 @@ class FilePlanRun {
       }
       update('正在识别操作 · ${peers.length} 台设备');
       final intent = FileIntent.parse(
-        await modelPlan(p, topic.route),
+        await modelPlan(p, topic.modelRoute),
         question: turn.question,
       );
       check();

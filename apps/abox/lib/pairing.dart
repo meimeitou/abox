@@ -15,6 +15,8 @@ class _PairingState extends State<_Pairing> {
   _DevicesState get host => widget.host;
   late _Stage stage = widget.step == 1 ? _Stage.relay : _Stage.nearby;
   late final address = TextEditingController(text: host.relayAddress);
+  bool direct = false, savingPort = false;
+  final routes = TextEditingController(), port = TextEditingController();
   final input = TextEditingController();
   late bool on = host.internet;
   bool get ready =>
@@ -61,8 +63,59 @@ class _PairingState extends State<_Pairing> {
     clock?.cancel();
     discard();
     address.dispose();
+    routes.dispose();
+    port.dispose();
     input.dispose();
     super.dispose();
+  }
+
+  void chooseMode(int index) {
+    direct = index == 1;
+    if (direct) {
+      final data = host.lan?.read();
+      port.text = data?.listenPort == 0
+          ? ''
+          : data?.listenPort.toString() ?? '';
+      routes.text = data?.bound.take(4).join('\n') ?? '';
+    }
+    change(index == 0 ? _Stage.nearby : _Stage.offer);
+  }
+
+  Future<void> applyPort() async {
+    final n = port.text.trim().isEmpty ? 0 : parseRelayPort(port.text.trim());
+    final lan = host.lan;
+    if (n == null || lan == null || host.busy || working) {
+      setState(() => note = n == null ? '端口范围为 1 至 65535' : '请在连接就绪且传输结束后再试');
+      return;
+    }
+    discard();
+    setState(() => savingPort = true);
+    try {
+      if (!lan.direct({'op': 'port', 'port': n})) throw '无法保存端口';
+      for (
+        var i = 0;
+        i < 40 && mounted && host.lan == lan && lan.read().listenPort != n;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (!mounted || host.lan != lan) return;
+      if (lan.read().listenPort != n) throw '无法保存端口';
+      host.stop();
+      await host.toggle(true, restoreOnly: true);
+      if (!mounted) return;
+      final data = host.lan?.read();
+      routes.text = data?.bound.take(4).join('\n') ?? '';
+      note = data == null
+          ? '连接未启动'
+          : n != 0 && !data.bound.any((a) => a.endsWith(':$n'))
+          ? '端口不可用，当前使用自动端口'
+          : '监听端口已更新';
+    } catch (e) {
+      note = e.toString();
+    } finally {
+      if (mounted) setState(() => savingPort = false);
+    }
   }
 
   void change(_Stage next) {
@@ -72,15 +125,21 @@ class _PairingState extends State<_Pairing> {
       scanning = false;
       note = null;
     });
-    if (next == _Stage.offer && ready) issue();
+    if (next == _Stage.offer && !direct && ready) issue();
   }
 
   void issue() {
     final lan = host.lan;
-    if (lan == null || !ready) return;
+    if (lan == null || (!direct && !ready)) return;
     try {
-      final v = PairInvite.issue(host.data!.id, host.relayAddress);
-      if (!lan.ticket('offer:${v.token}')) {
+      final v = PairInvite.issue(
+        lan.read().id,
+        direct ? routes.text : host.relayAddress,
+        direct: direct,
+      );
+      if (!(direct
+          ? lan.direct({'op': 'offer', 'token': v.token})
+          : lan.ticket('offer:${v.token}'))) {
         throw const FormatException('生成失败，请重试');
       }
       setState(() {
@@ -162,6 +221,35 @@ class _PairingState extends State<_Pairing> {
     });
   }
 
+  void connectDirect() {
+    try {
+      final v = invite!;
+      if (!v.expires.isAfter(DateTime.now())) {
+        throw const FormatException('邀请已过期，请让对方重新生成');
+      }
+      final addresses = directAddresses(routes.text);
+      final lan = host.lan;
+      if (addresses.isEmpty ||
+          lan == null ||
+          !lan.direct({
+            'op': 'join',
+            'peer': v.id,
+            'token': v.token,
+            'route': {'direction': 'auto', 'addresses': addresses},
+          })) {
+        throw const FormatException('请检查地址和连接状态');
+      }
+      setState(() {
+        service = lan;
+        stage = _Stage.join;
+        waiting = true;
+        note = null;
+      });
+    } on FormatException catch (e) {
+      setState(() => note = e.message);
+    }
+  }
+
   void join([String? raw]) {
     if (waiting || working) return;
     try {
@@ -174,6 +262,12 @@ class _PairingState extends State<_Pairing> {
         scanning = false;
         note = null;
       });
+      direct = v.direct;
+      if (direct) {
+        routes.text = v.addresses.join('\n');
+        setState(() => stage = _Stage.review);
+        return;
+      }
       if (!ready || v.relay != host.relayAddress) {
         setState(() => stage = _Stage.review);
         return;
@@ -366,11 +460,11 @@ class _PairingState extends State<_Pairing> {
       title: const Text('设备不在同一网络？'),
       subtitle: const Text('通过中继器跨网配对'),
       trailing: const Icon(Icons.chevron_right),
-      onTap: () => change(_Stage.offer),
+      onTap: () => chooseMode(2),
     ),
   ];
   List<Widget> cross() => [
-    if (ready)
+    if (!direct && ready)
       ListTile(
         contentPadding: EdgeInsets.zero,
         leading: const Icon(Icons.public),
@@ -391,7 +485,16 @@ class _PairingState extends State<_Pairing> {
       (i) => change(i == 0 ? _Stage.offer : _Stage.join),
     ),
     if (stage == _Stage.offer) ...[
-      if (!ready) ...[
+      if (direct && host.lan == null) ...[
+        FilledButton(
+          onPressed: working
+              ? null
+              : () => host.toggle(true).then((_) {
+                  if (mounted) chooseMode(1);
+                }),
+          child: const Text('开启设备连接'),
+        ),
+      ] else if (!direct && !ready) ...[
         title('先设置跨网连接'),
         const Text('先设置中继器地址，或直接接收对方的邀请。'),
         buttons([
@@ -405,11 +508,45 @@ class _PairingState extends State<_Pairing> {
           ),
         ]),
       ] else ...[
+        if (direct) ...[
+          if (invite == null) ...[
+            title('本机直连地址'),
+            TextField(
+              controller: routes,
+              minLines: 1,
+              maxLines: 4,
+              decoration: const InputDecoration(
+                hintText: '192.168.1.8:17890',
+                helperText: '每行一个地址。可填写对方能访问的域名或映射地址。',
+                helperMaxLines: 2,
+              ),
+            ),
+            ExpansionTile(
+              title: const Text('固定 UDP 端口'),
+              subtitle: const Text('需要重启后按原地址连接时，请固定端口。'),
+              children: [
+                TextField(
+                  controller: port,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '本机监听端口',
+                    hintText: '留空自动分配',
+                  ),
+                ),
+                TextButton(
+                  onPressed: savingPort ? null : applyPort,
+                  child: const Text('保存并重新连接'),
+                ),
+              ],
+            ),
+          ] else
+            Text(invite!.addresses.join('\n'), textAlign: TextAlign.center),
+        ],
         if (invite != null) ...[
           Center(
             child: QrImageView(
               data: invite!.code,
-              size: 238,
+              size: direct ? 286 : 238,
               backgroundColor: Colors.white,
               padding: const EdgeInsets.all(18),
             ),
@@ -419,13 +556,23 @@ class _PairingState extends State<_Pairing> {
             '用另一台设备扫码 · ${remaining ~/ 60}:${(remaining % 60).toString().padLeft(2, "0")} 内有效，仅限一次',
             textAlign: TextAlign.center,
           ),
-          const Text(
-            '打开「设备 → 添加设备 → 跨网配对 → 接收邀请」',
+          Text(
+            direct
+                ? '打开「设备 → 添加设备 → 地址直连 → 接收邀请」'
+                : '打开「设备 → 添加设备 → 跨网配对 → 接收邀请」',
             textAlign: TextAlign.center,
           ),
         ],
         buttons([
-          TextButton(onPressed: issue, child: const Text('重新生成')),
+          if (direct && invite != null)
+            TextButton(
+              onPressed: () => change(_Stage.offer),
+              child: const Text('修改地址'),
+            ),
+          TextButton(
+            onPressed: savingPort ? null : issue,
+            child: Text(invite == null ? '生成邀请' : '重新生成'),
+          ),
           if (invite != null)
             FilledButton.icon(
               onPressed: () => copyWithNotice(
@@ -443,7 +590,7 @@ class _PairingState extends State<_Pairing> {
       title('正在验证邀请…'),
       TextButton(onPressed: () => change(_Stage.join), child: const Text('取消')),
     ] else ...[
-      title('扫描对方二维码，或粘贴邀请'),
+      title(Platform.isWindows ? '粘贴对方发来的邀请' : '扫描对方二维码，或粘贴邀请'),
       if (scanning)
         SizedBox(
           height: 230,
@@ -458,11 +605,12 @@ class _PairingState extends State<_Pairing> {
             },
           ),
         ),
-      OutlinedButton.icon(
-        onPressed: () => setState(() => scanning = !scanning),
-        icon: const Icon(Icons.qr_code_scanner),
-        label: Text(scanning ? '关闭相机' : '扫码配对'),
-      ),
+      if (!Platform.isWindows)
+        OutlinedButton.icon(
+          onPressed: () => setState(() => scanning = !scanning),
+          icon: const Icon(Icons.qr_code_scanner),
+          label: Text(scanning ? '关闭相机' : '扫码配对'),
+        ),
       const SizedBox(height: 18),
       TextField(
         controller: input,
@@ -552,15 +700,41 @@ class _PairingState extends State<_Pairing> {
           children: [
             if (tabs)
               nav(
-                ['附近设备', '跨网配对'],
-                stage == _Stage.nearby ? 0 : 1,
-                (i) => change(i == 0 ? _Stage.nearby : _Stage.offer),
+                ['附近设备', '地址直连', '跨网配对'],
+                stage == _Stage.nearby
+                    ? 0
+                    : direct
+                    ? 1
+                    : 2,
+                chooseMode,
               ),
             if (stage == _Stage.relay && widget.step != 1) title('跨网连接'),
             ...switch (stage) {
               _Stage.nearby => nearby(),
               _Stage.relay => relay(),
               _Stage.offer || _Stage.join => cross(),
+              _Stage.review when direct => [
+                title('核对对方的直连地址'),
+                TextField(
+                  controller: routes,
+                  minLines: 1,
+                  maxLines: 6,
+                  decoration: const InputDecoration(
+                    labelText: '对方地址',
+                    helperText: '每行一个，仅连接你信任的设备。',
+                  ),
+                ),
+                buttons([
+                  OutlinedButton(
+                    onPressed: () => change(_Stage.join),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: connectDirect,
+                    child: const Text('连接设备'),
+                  ),
+                ]),
+              ],
               _Stage.review => [
                 title('邀请使用了其他中继器'),
                 const Text('请与邀请方核对地址，确认后再检测连接。'),

@@ -10,6 +10,11 @@ on:
       - 'crates/**'
       - 'Cargo.*'
       - 'scripts/*.sh'
+      - 'scripts/test-linux-peer.py'
+      - 'config/client.example.toml'
+      - '.github/workflows/linux-release.yml'
+      - 'deploy/linux/**'
+      - 'docs/linux.md'
 
 permissions:
   contents: read
@@ -19,6 +24,44 @@ env:
   CARGO_INCREMENTAL: '0'
 
 jobs:
+  linux:
+    name: linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and test headless client
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.arch }}-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "$target"
+          cargo test --locked -p abox-core -p abox-cli --features abox-core/lan
+          export "CC_${target//-/_}=musl-gcc"
+          cargo build --release --locked -p abox-cli --target "$target"
+          scripts/package-linux.sh "${{ matrix.arch }}" "target/$target/release/abox" dist
+          tar -xzf dist/abox-linux-${{ matrix.arch }}.tar.gz
+          (cd abox-linux-${{ matrix.arch }} && sha256sum -c SHA256SUMS)
+          python3 scripts/test-linux-peer.py "abox-linux-${{ matrix.arch }}/abox"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ABox-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
   build:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}

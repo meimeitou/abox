@@ -344,10 +344,12 @@ impl Files {
             }
             buf.truncate(BLOCK);
             file.rewind().await?;
+            let digest = hash.finalize().to_hex().to_string();
+            job.edit(|i| i.view.digest = digest.clone());
             let header = serde_json::to_vec(&Offer {
                 name,
                 size: meta.len(),
-                hash: hash.finalize().to_hex().to_string(),
+                hash: digest,
             })?;
             let (mut tx, mut rx) = if let Some(pair) = streams {
                 pair

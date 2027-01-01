@@ -12,6 +12,8 @@ AboxLan *abox_start_private_v1(const char *directory, const char *host, bool rel
 /* Application-private LAN path. -1 inspect, 0 purge partials, 1..365 retention days. */
 char *abox_storage(const char *directory, int32_t days);
 char *abox_lan_state(const AboxLan *handle);
+/* Local direct configuration and pairing JSON. Submission is asynchronous. */
+bool abox_lan_direct(const AboxLan *handle, const char *json);
 bool abox_lan_ticket(const AboxLan *handle, const char *id);
 bool abox_lan_invite(const AboxLan *handle, const char *id);
 bool abox_lan_trust(const AboxLan *handle, const char *id, bool enabled);

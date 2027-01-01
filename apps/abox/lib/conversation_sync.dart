@@ -113,6 +113,7 @@ class ConversationReplica {
     meta[t.id] = {
       'rev': _revision(meta[t.id]),
       'pin': t.pinned,
+      if (t.execution.isNotEmpty) 'location': t.location,
       'archive': archive ?? archived(t),
       if (t.customTitle && !sensitiveText(t.title)) 'title': t.title,
     };
@@ -277,15 +278,23 @@ class ConversationReplica {
   }
 
   bool _share(Turn t) =>
-      t.tool.isEmpty &&
-      t.result == null &&
-      t.target.isEmpty &&
-      t.status == 'complete' &&
-      t.question.trim().isNotEmpty &&
-      t.answer.trim().isNotEmpty &&
-      !sensitiveText(t.question) &&
-      !sensitiveText(t.answer) &&
-      utf8.encode(jsonEncode([t.question, t.answer])).length <= 180000;
+      (t.summary != null &&
+          t.origin != null &&
+          t.status == 'complete' &&
+          t.question.isNotEmpty &&
+          !sensitiveText(t.question) &&
+          !sensitiveText(t.summary!) &&
+          t.question.length < 8192) ||
+      t.summary == null &&
+          t.tool.isEmpty &&
+          t.result == null &&
+          t.target.isEmpty &&
+          t.status == 'complete' &&
+          t.question.trim().isNotEmpty &&
+          t.answer.trim().isNotEmpty &&
+          !sensitiveText(t.question) &&
+          !sensitiveText(t.answer) &&
+          utf8.encode(jsonEncode([t.question, t.answer])).length <= 180000;
   final _pendingTopics = <Topic>{};
   void _index(int through) {
     if (_events.length >= through || (!dirty && _pendingTopics.isEmpty)) return;
@@ -318,9 +327,7 @@ class ConversationReplica {
     while (_pendingTopics.isNotEmpty && _events.length < through) {
       final t = _pendingTopics.first;
       _pendingTopics.remove(t);
-      if (privateTopics.contains(t.id) ||
-          t.target.isNotEmpty ||
-          meta[t.id]?['removed'] == true) {
+      if (privateTopics.contains(t.id) || meta[t.id]?['removed'] == true) {
         continue;
       }
       late final byId = {for (final m in t.all) m.id: m};
@@ -340,9 +347,11 @@ class ConversationReplica {
             t.id,
             parent?.id,
             m.question,
-            m.answer,
+            m.summary ?? m.answer,
             m.time,
-            book.find(t.profileId)?.model,
+            m.origin?['modelName'] ?? book.find(t.profileId)?.model,
+            m.origin,
+            m.summary,
           ),
         );
       }
@@ -353,6 +362,46 @@ class ConversationReplica {
     }
   }
 
+  static bool _strings(dynamic v, Set<String> keys) =>
+      v is Json &&
+      v.entries.every(
+        (e) =>
+            keys.contains(e.key) &&
+            (e.value == null || e.value is String && e.value.length <= 256),
+      );
+  static bool validOrigin(dynamic v) =>
+      _strings(v, {
+        'creator',
+        'createdName',
+        'executor',
+        'executorName',
+        'sender',
+        'senderName',
+        'agent',
+        'agentName',
+        'model',
+        'modelName',
+        'modelPeer',
+      }) &&
+      [
+        'creator',
+        'sender',
+        'executor',
+      ].every((k) => v[k] is String && _key.hasMatch(v[k]));
+  static bool validLocation(dynamic v) =>
+      v is Json &&
+      v['explicit'] is bool &&
+      _strings(Json.from(v)..remove('explicit'), {
+        'creator',
+        'execution',
+        'name',
+        'agent',
+        'agentName',
+        'model',
+        'label',
+      }) &&
+      v['execution'] is String &&
+      _key.hasMatch(v['execution']);
   static const _pageSize = 2400;
 
   // A page always starts with a self-contained row, even mid-conversation.
@@ -368,10 +417,12 @@ class ConversationReplica {
         continue;
       }
       if (row is! List ||
-          !(row.length == 7 || (row.length == 4 && prev != null))) {
+          !(row.length == 9 ||
+              row.length == 7 ||
+              (row.length == 4 && prev != null))) {
         throw const FormatException('无效的同步事件');
       }
-      final full = row.length == 7;
+      final full = row.length >= 7;
       final model = full ? row[6] : prev!['model'];
       final event = <String, dynamic>{
         'type': 'turn',
@@ -382,6 +433,7 @@ class ConversationReplica {
         'topic': full ? row[4] : prev!['topic'],
         'parent': full ? row[5] : prev!['id'],
         'model': ?model,
+        if (row.length == 9) ...{'origin': row[7], 'summary': row[8]},
       };
       events.add(event);
       prev = event;
@@ -405,6 +457,7 @@ class ConversationReplica {
             prev != null &&
             item.topic == prev.topic &&
             item.model == prev.model &&
+            item.origin == null &&
             item.parent == prev.id;
         event = [
           item.id,
@@ -412,6 +465,7 @@ class ConversationReplica {
           item.answer,
           item.time,
           if (!chained) ...[item.topic, item.parent, item.model],
+          if (item.origin != null) ...[item.origin, item.summary],
         ];
         prev = item;
       } else {
@@ -490,6 +544,7 @@ class ConversationReplica {
           if (!isMemory) ...{
             'archive': e['archive'] == true,
             'pin': e['pin'] == true,
+            if (validLocation(e['location'])) 'location': e['location'],
           },
         };
         if (isMemory) {
@@ -520,6 +575,14 @@ class ConversationReplica {
       final turn = Turn(q, '', id: id, time: e['time'], parent: parent)
         ..answer = a
         ..status = 'complete';
+      if (e['origin'] != null) {
+        if (!validOrigin(e['origin'])) continue;
+        turn.origin = e['origin'];
+        if (e['summary'] != null) {
+          if (e['summary'] != a || a.length > 120) continue;
+          turn.summary = a;
+        }
+      }
       if (!_share(turn)) continue;
       final t = topics.putIfAbsent(group, () {
         final local = book.profiles
@@ -532,7 +595,31 @@ class ConversationReplica {
         book.topics.insert(0, newTopic);
         return newTopic;
       });
-      if (tips[group] == parent) {
+      if (tips[group] == parent && !t.busy) {
+        final origin = turn.origin;
+        if (origin != null) {
+          t.creator = origin['creator'];
+          t.creatorName = origin['createdName'] ?? '';
+          t.execution = origin['executor'];
+          t.explicitExecutor = true;
+          t.agentId = origin['agent'];
+          t.agentName = origin['agentName'];
+          t.remoteModel = origin['model'];
+          t.remoteLabel =
+              origin['modelName'] ?? (e['model'] is String ? e['model'] : null);
+          if (!book.execution.remote(t)) {
+            final key = origin['model'];
+            if (key is String &&
+                key.startsWith('m:') &&
+                book.find(key.substring(2)) != null) {
+              t.profileId = key.substring(2);
+            }
+            t.remoteModel = null;
+            t.remoteLabel = null;
+          }
+          t.route = null;
+          book.execution.bind(t);
+        }
         t.append(turn);
         t._recordHistory();
         tips[group] = id;
@@ -556,6 +643,19 @@ class ConversationReplica {
         if (book.current == t) book.current = book.topics.first;
       } else if (state != null) {
         t.pinned = state['pin'] == true;
+        if (!t.busy &&
+            book.active != t &&
+            validLocation(state['location']) &&
+            events.any(
+              (e) =>
+                  e['type'] == 'meta' &&
+                  e['id'] == id &&
+                  e['rev'] == state['rev'],
+            )) {
+          t.restoreLocation(state['location']);
+          t.route = null;
+          book.execution.bind(t);
+        }
         if (state['title'] != null) {
           t.title = state['title'];
           t.customTitle = true;
@@ -578,8 +678,11 @@ class _ReplyEvent {
     this.answer,
     this.time,
     this.model,
+    this.origin,
+    this.summary,
   );
   final String id, topic, question, answer;
-  final String? parent, model;
+  final String? parent, model, summary;
+  final Json? origin;
   final int time;
 }

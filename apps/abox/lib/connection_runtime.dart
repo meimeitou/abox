@@ -197,8 +197,10 @@ class ConnectionRuntime {
     final current = service.lan;
     final next = current.read();
     current.checkNearby(next);
+    if (next.id.length == 64) book.execution.identify(next.id);
     book.transferring = next.transfers.any((t) => t.active);
     _active =
+        book.execution.hosting ||
         book.transferring ||
         service.inFlight != 0 ||
         service.tasks.busy ||
@@ -216,6 +218,10 @@ class ConnectionRuntime {
       if (syncSupported) service.sync.connections(peers);
       service.tasks.tick(peers);
       book.agents.mesh.connections(peers, service.request);
+      for (final p in book.agents.mesh.online.values) {
+        book.execution.announce(p);
+      }
+      book.execution.tickActions();
       service.exchangeInfo(peers);
       service.library.connections(peers);
     }

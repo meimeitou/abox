@@ -1,6 +1,6 @@
 import 'dart:ffi';
 
-const expectedAbiVersion = 4;
+const expectedAbiVersion = 5;
 const libraryPath = String.fromEnvironment('ABOX_LIB');
 
 int readAbiVersion(String path) {

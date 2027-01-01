@@ -127,6 +127,19 @@ pub unsafe extern "C" fn abox_lan_ticket(handle: *const Lan, id: *const c_char) 
 }
 
 /// # Safety
+/// handle must be live and id must point to a NUL-terminated direct command.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn abox_lan_direct(handle: *const Lan, id: *const c_char) -> bool {
+    let Some(lan) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    !id.is_null()
+        && unsafe { CStr::from_ptr(id) }
+            .to_str()
+            .is_ok_and(|s| lan.direct(s).is_ok())
+}
+
+/// # Safety
 /// Pass a string from abox_lan_state exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn abox_string_free(s: *mut c_char) {

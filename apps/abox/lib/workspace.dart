@@ -1,3 +1,4 @@
+import 'dart:convert' show jsonEncode, jsonDecode;
 import 'dart:async';
 import 'dart:io';
 
@@ -8,6 +9,9 @@ import 'task_pages.dart';
 import 'directories.dart'
     show
         DirectoryService,
+        ExecutorTools,
+        OpenTools,
+        OpenInstruction,
         SyncCenter,
         SkillSync,
         FlowSpec,
@@ -26,6 +30,8 @@ import 'input_fields.dart';
 import 'mobile_picker.dart';
 
 import 'chat.dart';
+import 'services_panel.dart';
+import 'linux_management.dart';
 import 'result_card.dart';
 import 'agent_center.dart';
 import 'information_center.dart';
@@ -41,14 +47,17 @@ import 'tool_center.dart';
 import 'tool_registry.dart';
 import 'clipboard.dart';
 import 'lan.dart';
+import 'relay_port.dart' show directAddresses;
 import 'share_inbox.dart';
 import 'storage_center.dart';
 
 import 'settings_layout.dart';
 part 'settings_page.dart';
 part 'desktop.dart';
+part 'desktop_preview.dart';
 part 'device_detail.dart';
 part 'assistant_actions.dart';
+part 'route_picker.dart';
 part 'agent_execution.dart';
 part 'assistant_clipboard.dart';
 part 'assistant_share.dart';
@@ -132,6 +141,7 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   ];
   _TargetQuestion? pendingTarget;
   bool settingsOpen = false;
+  bool routing = false;
   final settingsUpdates = ValueNotifier(0);
   final scaffold = GlobalKey<ScaffoldState>();
   late final book = widget.conversations ?? Conversations();
@@ -226,7 +236,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     book.addListener(redraw);
-    if (Platform.isMacOS && libraryPath.isNotEmpty) restoreLayout();
+    if ((Platform.isMacOS || Platform.isWindows) && libraryPath.isNotEmpty) {
+      restoreLayout();
+    }
     if (widget.conversations == null && libraryPath.isNotEmpty) book.load();
   }
 
@@ -307,7 +319,108 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     super.dispose();
   }
 
+  Future<void> chooseExecution({bool serviceOnly = false}) async {
+    final t = current;
+    if (t.busy || book.active == t || book.loading) return;
+    final location = book.execution;
+    final key = serviceOnly
+        ? t.execution
+        : wide
+        ? await pickOne<String>(
+            context,
+            '对话执行设备',
+            [
+              PickItem(
+                'local',
+                DeviceNames.localName,
+                Icons.computer,
+                detail: '本机',
+                online: true,
+              ),
+              const PickItem(
+                'auto',
+                '自动推荐',
+                Icons.auto_awesome_outlined,
+                detail: '按任务建议执行设备',
+              ),
+              for (final p in widget.peers.where((p) => p.trusted))
+                PickItem(
+                  p.id,
+                  p.cardName,
+                  _deviceIcon(p),
+                  detail: p.availability,
+                  enabled: p.connected,
+                  online: p.connected,
+                ),
+            ],
+            anchor: executionKey,
+            selected: t.automatic
+                ? 'auto'
+                : location.remote(t)
+                ? t.execution
+                : 'local',
+          )
+        : await sheet<String>(context, '执行设备', [
+            option('local', '本机', DeviceNames.localName, Icons.devices),
+            option('auto', '自动推荐', '按任务建议执行设备', Icons.auto_awesome_outlined),
+            for (final p in widget.peers.where((p) => p.trusted))
+              option(p.id, p.cardName, p.availability, Icons.computer),
+          ]);
+    if (!mounted || key == null || current != t || t.busy) return;
+    if (key == 'auto') {
+      location.select(t, '');
+      t.automatic = true;
+      book.save();
+      return;
+    }
+    if (key == 'local') {
+      location.select(t, '');
+      if (t.agentId != null && t.route == null) notice('本机缺少该智能体，请同步配置或切换智能体');
+      return;
+    }
+    try {
+      final offers = await location.offers(key);
+      if (!mounted || current != t || t.busy) return;
+      if (offers.isEmpty) {
+        notice('该设备未配置模型或未允许执行');
+        return;
+      }
+      final selected = wide
+          ? await pickOne<String>(context, '在 ${location.name(key)} 执行', [
+              for (final o in offers)
+                PickItem(
+                  o['id'],
+                  o['label'],
+                  Icons.smart_toy_outlined,
+                  detail: o['model'],
+                ),
+            ], anchor: executionKey)
+          : await sheet<String>(context, '在 ${location.name(key)} 执行', [
+              for (final o in offers)
+                option(
+                  o['id'],
+                  o['label'],
+                  o['id'].startsWith('a:')
+                      ? o['model']
+                      : '通用对话 · ${o["model"]}',
+                  Icons.smart_toy_outlined,
+                ),
+            ]);
+      if (!mounted || selected == null || current != t || t.busy) return;
+      location.select(
+        t,
+        key,
+        offer: offers.firstWhere((o) => o['id'] == selected),
+      );
+    } catch (e) {
+      if (mounted) notice(e is String ? e : '无法获取可用智能体');
+    }
+  }
+
   Future<void> switchAgent() async {
+    if (book.execution.remote(current)) {
+      return chooseExecution(serviceOnly: true);
+    }
     final t = current;
     if (t.busy || book.loading) return;
     final key = await pickOne<String>(
@@ -348,7 +461,13 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
 
   Future<void> configure() async {
     if (book.loading || current.busy) return;
-    if (book.profiles.isEmpty) {
+    if (book.execution.remote(current)) {
+      return chooseExecution(serviceOnly: true);
+    }
+    final shared = {
+      for (final v in book.services.available('model')) 'service/${v['id']}': v,
+    };
+    if (book.profiles.isEmpty && shared.isEmpty) {
       await desktopSettings(2);
       return;
     }
@@ -359,14 +478,33 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     final t = current;
     final id = await pickModel(
       context,
-      book.profiles,
-      t.profileId,
+      [
+        ...book.profiles,
+        for (final e in shared.entries)
+          Profile(
+            book.services.title(e.value),
+            Profile.ompUrl,
+            'shared',
+            id: e.key,
+            providerLabel: '设备共享',
+            providerId: '@shared',
+          ),
+      ],
+      t.sharedModel == null ? t.profileId : 'service/${t.sharedModel!["id"]}',
       anchor: modelKey,
       after: option('settings', '管理模型服务', '', Icons.settings_outlined),
     );
     if (!mounted || current != t || id == null) return;
     if (id == 'settings') {
       await desktopSettings(2);
+      return;
+    }
+    if (shared.containsKey(id)) {
+      try {
+        book.services.useModel(shared[id]);
+      } catch (e) {
+        notice(e.toString());
+      }
       return;
     }
     if (!book.switchModel(id)) notice('当前无法切换模型');
@@ -417,8 +555,15 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
 
   String query = '';
   String? selected;
-  double leftWidth = 248, rightWidth = 300;
-  bool hideRight = false;
+  double leftWidth = 248, rightWidth = 396;
+  final executionKey = GlobalKey();
+  ResultFile? selectedFile;
+  Topic? previewTopic;
+  ResultFile? get previewFile =>
+      previewTopic == current && validResult(selectedFile)
+      ? selectedFile
+      : null;
+  bool hideRight = false, showRecent = false;
   bool folded = false, fromList = false;
   bool get wide =>
       !Platform.isAndroid &&
@@ -438,6 +583,9 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     }
   }
 
+  bool get hasOpenRequest => book.execution.actions.values.any(
+    (j) => j['incoming'] == true && j['state'] == 'pending',
+  );
   bool get waiting =>
       widget.transfers.any((t) => t.incoming && t.status == 'waiting');
   Peer? get peer =>
@@ -482,7 +630,11 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   void open(Topic t) {
-    if (t != current) pendingTarget?.finish(null);
+    if (t != current) {
+      selectedFile = null;
+      previewTopic = null;
+      pendingTarget?.finish(null);
+    }
     if (t.route == null &&
         book.find(t.profileId) == null &&
         t.target.isEmpty &&
@@ -501,6 +653,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   }
 
   void create([Peer? p]) {
+    selectedFile = null;
+    previewTopic = null;
     pendingTarget?.finish(null);
     final id = book.agents.defaultAgent;
     final agent = book.agents.body(id);
@@ -544,7 +698,8 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                     child: Badge(
                       isLabelVisible:
                           n == 6 &&
-                          (waiting ||
+                          (hasOpenRequest ||
+                              waiting ||
                               widget.inbox?.jobs.isNotEmpty == true ||
                               widget.transfers.any((t) => t.active)),
                       child: Icon(
@@ -584,7 +739,10 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
       ),
       icon: Badge(
         isLabelVisible:
-            n == 6 && (waiting || widget.inbox?.jobs.isNotEmpty == true),
+            n == 6 &&
+            (hasOpenRequest ||
+                waiting ||
+                widget.inbox?.jobs.isNotEmpty == true),
         child: Icon(glyphs[n], size: 22),
       ),
     );
@@ -594,38 +752,6 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
     tooltip: '切换主题',
     onPressed: () => widget.onTheme(!dark),
     icon: Icon(dark ? Icons.light_mode_outlined : Icons.dark_mode_outlined),
-  );
-  Widget rail() => ColoredBox(
-    color: colors.surfaceContainerLow,
-    child: SizedBox(
-      width: 66,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        child: CustomScrollView(
-          slivers: [
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Column(
-                children: [
-                  const SizedBox(height: 18),
-                  Image.asset('assets/logo.png', height: 34),
-                  const SizedBox(height: 24),
-                  for (final i in mainTabs)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 14),
-                      child: nav(i),
-                    ),
-                  const Spacer(),
-                  themeButton(),
-                  nav(3),
-                  const SizedBox(height: 16),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
   );
   Widget local() => ListTile(
     contentPadding: const EdgeInsets.symmetric(horizontal: 6),
@@ -1229,6 +1355,20 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
   Future<void> chooseDevice() async {
     if (current.busy) return;
     final topic = current;
+    if (book.execution.remote(topic)) {
+      final key = await sheet<String>(context, '操作设备', [
+        option('auto', '自动选择', '按指令或提示词选择', Icons.auto_awesome),
+        option('', '仅对话', '不调用设备工具', Icons.chat_outlined),
+        for (final p in widget.peers.where((p) => p.trusted && p.connected))
+          option(p.id, p.cardName, p.availability, Icons.devices),
+      ]);
+      if (key != null && mounted && topic == current && !topic.busy) {
+        topic.autoTools = key.isNotEmpty;
+        topic.target = key == 'auto' ? '' : key;
+        book.save();
+      }
+      return;
+    }
     var picked = await targetPicker(locked: !canSelectTarget);
     if (!mounted || topic != current || picked == null) return;
     if (picked == 'general') {
@@ -1261,16 +1401,30 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         MediaQuery.viewInsetsOf(context).bottom -
         MediaQuery.paddingOf(context).vertical;
     final short = remaining < 300;
-    final left = folded
-        ? 66.0
-        : leftWidth.clamp(218.0, screen.width < 1080 ? 242.0 : 310.0);
-    final right = rightWidth.clamp(268.0, 370.0);
-    final canInspect = wide && tab == 0 && screen.width - left - right >= 494;
-    final inspect = canInspect && !hideRight;
+    final left = panelLeft(screen);
+    final right = panelRight(screen);
+    final canInspect = splitPreview(screen);
+    final inspect =
+        canInspect &&
+        !hideRight &&
+        (previewFile != null ||
+            current.messages.isEmpty ||
+            showRecent ||
+            waiting ||
+            widget.transfers.any((t) => t.active));
+    void toggleInspector() {
+      setState(() {
+        hideRight = inspect;
+        showRecent = !inspect && previewFile == null;
+      });
+      saveLayout();
+    }
+
     final showTransfers =
         !inspect &&
         tab != 6 &&
-        (waiting ||
+        (hasOpenRequest ||
+            waiting ||
             widget.transfers.any((t) => t.active) ||
             widget.inbox?.jobs.isNotEmpty == true);
     final transferLabel = waiting ? '有文件等待接收' : '查看正在进行的传输';
@@ -1288,30 +1442,33 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
         : labels[tab];
     return CallbackShortcuts(
       bindings: {
-        if (wide)
-          const SingleActivator(LogicalKeyboardKey.keyB, meta: true): () {
-            setState(() => folded = !folded);
-            saveLayout();
-          },
-        if (wide && tab == 0)
-          const SingleActivator(
-            LogicalKeyboardKey.keyD,
-            meta: true,
-            shift: true,
-          ): chooseDevice,
-        if (canInspect)
-          const SingleActivator(
-            LogicalKeyboardKey.keyB,
-            meta: true,
-            shift: true,
-          ): () {
-            setState(() => hideRight = !hideRight);
-            saveLayout();
-          },
-        if (wide)
-          const SingleActivator(LogicalKeyboardKey.comma, meta: true):
-              desktopSettings,
         for (final mac in [true, false]) ...{
+          if (wide && tab == 0)
+            SingleActivator(
+              LogicalKeyboardKey.keyB,
+              meta: mac,
+              control: !mac,
+            ): () {
+              setState(() => folded = !folded);
+              saveLayout();
+            },
+          if (wide && tab == 0)
+            SingleActivator(
+              LogicalKeyboardKey.keyD,
+              meta: mac,
+              control: !mac,
+              shift: true,
+            ): chooseDevice,
+          if (canInspect)
+            SingleActivator(
+              LogicalKeyboardKey.keyB,
+              meta: mac,
+              control: !mac,
+              shift: true,
+            ): toggleInspector,
+          if (wide)
+            SingleActivator(LogicalKeyboardKey.comma, meta: mac, control: !mac):
+                desktopSettings,
           if (wide)
             for (final (n, key) in [
               LogicalKeyboardKey.digit1,
@@ -1357,465 +1514,595 @@ class _WorkspaceState extends State<Workspace> with WidgetsBindingObserver {
                 ? null
                 : Drawer(child: SafeArea(child: sidebar(drawer: true))),
             body: SafeArea(
-              child: Row(
+              child: Column(
                 children: [
-                  if (wide) ...[
-                    SizedBox(
-                      width: left,
-                      child: folded ? rail() : desktopNav(),
-                    ),
-                    splitter(true),
-                  ],
+                  if (wide) desktopBar(screen.width),
                   Expanded(
-                    child: Column(
+                    child: Row(
                       children: [
-                        SizedBox(
-                          height: short
-                              ? 48
-                              : wide
-                              ? 70
-                              : 54,
-                          child: Row(
-                            children: [
-                              IconButton(
-                                tooltip: tab == 1 || tab == 2 || tab >= 5
-                                    ? '返回'
-                                    : '导航',
-                                icon: Icon(
-                                  tab == 1 || tab == 2 || tab >= 5
-                                      ? Icons.arrow_back
-                                      : wide
-                                      ? Icons.view_sidebar_outlined
-                                      : detail
-                                      ? Icons.arrow_back
-                                      : Icons.menu,
-                                ),
-                                onPressed: () {
-                                  if (tab == 1 || tab == 2 || tab >= 5) {
-                                    back();
-                                  } else if (wide) {
-                                    setState(() => folded = !folded);
-                                    saveLayout();
-                                  } else if (detail) {
-                                    setState(() => selected = null);
-                                  } else {
-                                    scaffold.currentState?.openDrawer();
-                                  }
-                                },
-                              ),
-                              if (tab == 0 && !wide)
-                                Expanded(
-                                  child: InkWell(
-                                    key: agentKey,
-                                    onTap: switchAgent,
-                                    child: Column(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      children: [
-                                        if (current.messages.isNotEmpty &&
-                                            !short)
-                                          Text(
-                                            title,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                              fontSize: 16,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                        Row(
-                                          mainAxisAlignment:
-                                              MainAxisAlignment.center,
-                                          children: [
-                                            Flexible(
-                                              child: Text(
-                                                current.route?['label'] ??
-                                                    '通用对话',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style:
-                                                    current.messages.isEmpty ||
-                                                        short
-                                                    ? const TextStyle(
-                                                        fontSize: 17,
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                      )
-                                                    : TextStyle(
-                                                        fontSize: 12,
-                                                        color: colors
-                                                            .onSurfaceVariant,
-                                                      ),
-                                              ),
-                                            ),
-                                            Icon(
-                                              Icons.expand_more,
-                                              size: 16,
-                                              color: colors.onSurfaceVariant,
-                                            ),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                )
-                              else
-                                Expanded(
-                                  child: Text(
-                                    title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              if (tab == 6 && widget.directories != null)
-                                IconButton(
-                                  tooltip: '消息中心',
-                                  onPressed: () => openAutomation(
-                                    context,
-                                    widget.directories!.tasks,
-                                    tab: 4,
-                                  ),
-                                  icon: ListenableBuilder(
-                                    listenable: widget.directories!.tasks,
-                                    builder: (_, child) {
-                                      final count = widget
-                                          .clips!
-                                          .directories
-                                          .tasks
-                                          .dispatch
-                                          .attention;
-                                      return Badge.count(
-                                        count: count,
-                                        isLabelVisible: count > 0,
-                                        child: const Icon(
-                                          Icons.notifications_none,
-                                        ),
-                                      );
-                                    },
-                                  ),
-                                ),
-                              if (tab == 6 && widget.directories != null)
-                                IconButton(
-                                  tooltip: '任务目录与权限',
-                                  onPressed: () => Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => FileTasksPage(
-                                        widget.directories!.tasks,
-                                        widget.peers
-                                            .where(
-                                              (p) => p.connected && p.trusted,
-                                            )
-                                            .toList(),
-                                      ),
-                                    ),
-                                  ),
-                                  icon: const Icon(
-                                    Icons.folder_shared_outlined,
-                                  ),
-                                ),
-                              if (wide && tab == 0)
-                                Expanded(
-                                  child: Align(
-                                    alignment: Alignment.centerRight,
-                                    heightFactor: 1,
-                                    child: TextButton.icon(
-                                      key: agentKey,
-                                      onPressed: switchAgent,
-                                      icon: const Icon(
-                                        Icons.smart_toy_outlined,
-                                        size: 18,
-                                      ),
-                                      label: Text(
-                                        '${current.route?['label'] ?? "通用对话"} ⌄',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              if (tab == 0 && (!wide || folded)) ...[
-                                IconButton(
-                                  tooltip: '新对话',
-                                  onPressed: () => create(),
-                                  icon: const Icon(Icons.edit_square, size: 20),
-                                ),
-                              ],
-                              if (canInspect)
-                                IconButton(
-                                  tooltip: hideRight ? '展开辅助栏' : '收起辅助栏',
-                                  onPressed: () {
-                                    setState(() => hideRight = !hideRight);
-                                    saveLayout();
-                                  },
-                                  icon: const Icon(
-                                    Icons.vertical_split_outlined,
-                                  ),
-                                ),
-                              if (tab == 4 || tab == 1 && wide) ...[
-                                IconButton(
-                                  tooltip: '活动',
-                                  onPressed: () => go(2),
-                                  icon: const Icon(Icons.history),
-                                ),
-                                if (!wide)
-                                  IconButton(
-                                    tooltip: '设置',
-                                    onPressed: () => go(3),
-                                    icon: const Icon(Icons.settings_outlined),
-                                  ),
-                              ],
-                              if (tab == 1 &&
-                                  !detail &&
-                                  !wide &&
-                                  pairing == null)
-                                IconButton(
-                                  tooltip: '设置',
-                                  onPressed: () => go(3),
-                                  icon: const Icon(Icons.more_horiz),
-                                ),
-                            ],
-                          ),
-                        ),
-                        if (wide) const Divider(height: 1),
-                        if (!short && widget.shareBanner != null)
-                          Row(
-                            children: [
-                              Expanded(child: widget.shareBanner!),
-                              IconButton(
-                                tooltip: '带入助手',
-                                icon: const Icon(Icons.auto_awesome_outlined),
-                                onPressed: () {
-                                  if (book.active != null) return;
-                                  create();
-                                  current.draft =
-                                      widget.inbox?.rows
-                                          .where((r) => r['text'] != null)
-                                          .map((r) => r['text'])
-                                          .join('\n') ??
-                                      '';
-                                  book.save();
-                                },
-                              ),
-                            ],
-                          ),
-                        if (showTransfers && !(short && tab == 0))
-                          Material(
-                            color: colors.primaryContainer,
-                            child: ListTile(
-                              dense: true,
-                              leading: const Icon(Icons.swap_vert),
-                              title: Text(transferLabel),
-                              subtitle:
-                                  !waiting &&
-                                      widget.inbox?.jobs.isNotEmpty == true
-                                  ? Text(
-                                      widget.inbox!.running.length > 1
-                                          ? '正在向 ${widget.inbox!.running.map((j) => j.target).toSet().length} 台设备发送 · ${widget.inbox!.running.length} 个任务'
-                                          : (widget.inbox!.active ??
-                                                    widget.inbox!.jobs.first)
-                                                .progress,
-                                    )
-                                  : null,
-                              onTap: showTransfer,
-                            ),
-                          ),
-                        if (book.warning != null)
-                          Text(
-                            book.warning!,
-                            style: TextStyle(color: colors.error),
-                          ),
-                        if (tab == 0 &&
-                            book.active != null &&
-                            current != book.active)
-                          TextButton(
-                            onPressed: () => open(book.active!),
-                            child: const Text('另一对话正在生成 · 返回查看'),
-                          ),
+                        if (wide && left > 0) ...[
+                          SizedBox(width: left, child: desktopNav()),
+                          splitter(true),
+                        ],
                         Expanded(
-                          child: book.loading
-                              ? const Center(child: CircularProgressIndicator())
-                              : Stack(
-                                  fit: StackFit.expand,
+                          child: Column(
+                            children: [
+                              SizedBox(
+                                height: short
+                                    ? 48
+                                    : wide
+                                    ? screen.height < 890
+                                          ? 60
+                                          : 70
+                                    : 54,
+                                child: Row(
                                   children: [
-                                    // Retain only the current, idle conversation. Leaving a draft or a
-                                    // queued send must still dispose the editor and its pending callbacks.
-                                    if (tab == 0 ||
-                                        (current.messages.isNotEmpty &&
-                                            !current.busy &&
-                                            current.draft.isEmpty))
-                                      Visibility(
-                                        visible: tab == 0,
-                                        maintainState: true,
-                                        child: Chat(
-                                          key: ObjectKey(current),
-                                          topic: current,
-                                          peers: widget.peers,
-                                          book: book,
-                                          taskCard: assistantCard,
-                                          quick: quick,
-                                          inbox: widget.inbox,
-                                          deviceStrip: inspect
-                                              ? null
-                                              : deviceStrip(),
-                                          handoff: widget.directories == null
-                                              ? null
-                                              : shareConversation,
-                                          shortcuts: widget.directories == null
-                                              ? null
-                                              : (tab) => openAutomation(
-                                                  context,
-                                                  widget
-                                                      .clips!
-                                                      .directories
-                                                      .tasks,
-                                                  tab: tab,
+                                    IconButton(
+                                      tooltip: tab == 1 || tab == 2 || tab >= 5
+                                          ? '返回'
+                                          : '导航',
+                                      icon: Icon(
+                                        tab == 1 || tab == 2 || tab >= 5
+                                            ? Icons.arrow_back
+                                            : wide
+                                            ? Icons.view_sidebar_outlined
+                                            : detail
+                                            ? Icons.arrow_back
+                                            : Icons.menu,
+                                      ),
+                                      onPressed: () {
+                                        if (tab == 1 || tab == 2 || tab >= 5) {
+                                          back();
+                                        } else if (wide) {
+                                          setState(() => folded = !folded);
+                                          saveLayout();
+                                        } else if (detail) {
+                                          setState(() => selected = null);
+                                        } else {
+                                          scaffold.currentState?.openDrawer();
+                                        }
+                                      },
+                                    ),
+                                    if (tab == 0 && !wide)
+                                      Expanded(
+                                        child: InkWell(
+                                          key: agentKey,
+                                          onTap: switchAgent,
+                                          child: Column(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            children: [
+                                              if (current.messages.isNotEmpty &&
+                                                  !short)
+                                                Text(
+                                                  title,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: const TextStyle(
+                                                    fontSize: 16,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
                                                 ),
-                                          lastRows: () => lastRows(),
-                                          localAsk: canRunLocally,
-                                          chooseAgent: switchAgent,
-                                          chooseDevice: chooseDevice,
-                                          targetKey: targetKey,
-                                          modelKey: modelKey,
-                                          deviceIcon: target == null
-                                              ? Icons.devices_outlined
-                                              : _deviceIcon(target),
-                                          chooseFiles:
-                                              widget.directories == null
-                                              ? null
-                                              : chooseFiles,
-                                          device: current.filePeers.isNotEmpty
-                                              ? '文件 · ${current.filePeers.length} 台'
-                                              : current.route?['peer'] != null
-                                              ? '远端对话'
-                                              : current.route != null &&
-                                                    current.route?['tools'] !=
-                                                        true
-                                              ? '仅对话'
-                                              : switch (current.target) {
-                                                  '' =>
-                                                    current.autoTools
-                                                        ? '自动选择'
-                                                        : '仅对话',
-
-                                                  _ =>
-                                                    target?.cardName ??
-                                                        '${DeviceNames.text(current.target)} · 离线',
-                                                },
-                                          model: book.selected,
-                                          chooseModel: configure,
-                                          submit: (text) {
-                                            submitAssistant(text);
-                                          },
-                                          blocked: book.active != null,
-                                          cancel: book.cancel,
-                                          version: book.version,
-                                          replay: (turn, text) {
-                                            if (turn.toolName ==
-                                                    ToolSpec.devices.id ||
-                                                classifyAsk(text) ==
-                                                    AskKind.devices) {
-                                              answerDevices(
-                                                text,
-                                                replacing: turn,
-                                              );
-                                              return;
-                                            }
-                                            if (classifyAsk(text) !=
-                                                    AskKind.chat ||
-                                                turn.result?['job'] != null ||
-                                                turn.result?['clipboard'] ==
-                                                    true) {
-                                              notice('请从原任务继续，或重新输入操作。');
-                                              return;
-                                            }
-                                            if (book.selected == null) {
-                                              configure();
-                                              return;
-                                            }
-                                            if (turn.target.isNotEmpty &&
-                                                turn.target != current.target) {
-                                              showAppNotice(
-                                                context,
-                                                '请先切回该消息原来的目标设备',
-                                              );
-                                              return;
-                                            }
-                                            book.send(
-                                              text,
-                                              target == null
-                                                  ? null
-                                                  : widget.lan,
-                                              replacing: turn,
-                                              plainOnly: true,
+                                              Row(
+                                                mainAxisAlignment:
+                                                    MainAxisAlignment.center,
+                                                children: [
+                                                  Flexible(
+                                                    child: Text(
+                                                      current.route?['label'] ??
+                                                          current.agentName ??
+                                                          '通用对话',
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style:
+                                                          current
+                                                                  .messages
+                                                                  .isEmpty ||
+                                                              short
+                                                          ? const TextStyle(
+                                                              fontSize: 17,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w600,
+                                                            )
+                                                          : TextStyle(
+                                                              fontSize: 12,
+                                                              color: colors
+                                                                  .onSurfaceVariant,
+                                                            ),
+                                                    ),
+                                                  ),
+                                                  Icon(
+                                                    Icons.expand_more,
+                                                    size: 16,
+                                                    color:
+                                                        colors.onSurfaceVariant,
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      )
+                                    else
+                                      Expanded(
+                                        child: Text(
+                                          title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    if (!wide &&
+                                        tab == 6 &&
+                                        widget.directories != null)
+                                      IconButton(
+                                        tooltip: '消息中心',
+                                        onPressed: () => openAutomation(
+                                          context,
+                                          widget.directories!.tasks,
+                                          tab: 4,
+                                        ),
+                                        icon: ListenableBuilder(
+                                          listenable: widget.directories!.tasks,
+                                          builder: (_, child) {
+                                            final count = widget
+                                                .directories!
+                                                .tasks
+                                                .dispatch
+                                                .attention;
+                                            return Badge.count(
+                                              count: count,
+                                              isLabelVisible: count > 0,
+                                              child: const Icon(
+                                                Icons.notifications_none,
+                                              ),
                                             );
                                           },
                                         ),
                                       ),
-                                    if (tab != 0)
-                                      tab == 5
-                                          ? ReceiveCenter(
-                                              book,
-                                              widget.inbox,
-                                              widget.peers,
-                                              widget.transfers,
-                                            )
-                                          : tab == 6
-                                          ? TransferCenter(
-                                              widget.inbox,
-                                              widget.peers,
-                                              widget.transfers,
-                                              book.info,
-                                              widget.transferTile,
-                                              service: widget.directories,
-                                              book: book,
-                                              open: open,
-                                              showAutomation: !wide || folded,
-                                            )
-                                          : tab == 4
-                                          ? ListView(
-                                              padding: const EdgeInsets.all(16),
-                                              children: peerList(),
-                                            )
-                                          : tab == 2 || tab == 7
-                                          ? InformationCenter(
-                                              book,
-                                              widget.lan,
-                                              widget.directories,
-                                              widget.peers,
-                                              center,
-                                              () => go(1),
-                                              widget.onSend,
-                                              key: ValueKey(tab),
-                                              compact: tab == 2,
-                                              searchFocus: tab == 7
-                                                  ? searchFocus
-                                                  : null,
-                                              initialFilter: tab == 7
-                                                  ? initialFilter
-                                                  : '全部',
-                                              onSearch: findItems,
-                                              onInbox: () => go(5),
-                                              inbox: widget.inbox,
-                                              transfers: widget.transfers,
-                                              transferTile: widget.transferTile,
-                                              onOpen: open,
-                                            )
-                                          : page(),
+                                    if (tab == 6 && widget.directories != null)
+                                      IconButton(
+                                        tooltip: '任务目录与权限',
+                                        onPressed: () => Navigator.push(
+                                          context,
+                                          MaterialPageRoute(
+                                            builder: (_) => FileTasksPage(
+                                              widget.directories!.tasks,
+                                              widget.peers
+                                                  .where(
+                                                    (p) =>
+                                                        p.connected &&
+                                                        p.trusted,
+                                                  )
+                                                  .toList(),
+                                            ),
+                                          ),
+                                        ),
+                                        icon: const Icon(
+                                          Icons.folder_shared_outlined,
+                                        ),
+                                      ),
+                                    if (tab == 0)
+                                      ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          maxWidth: wide
+                                              ? screen.width < 1150
+                                                    ? 156
+                                                    : 234
+                                              : 96,
+                                        ),
+                                        child: KeyedSubtree(
+                                          key: executionKey,
+                                          child: TextButton(
+                                            key: const ValueKey(
+                                              'execution-device',
+                                            ),
+                                            onPressed: current.busy
+                                                ? null
+                                                : chooseExecution,
+                                            style: TextButton.styleFrom(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 6,
+                                                  ),
+                                              minimumSize: const Size(40, 40),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                const Icon(
+                                                  Icons.computer,
+                                                  size: 17,
+                                                ),
+                                                const SizedBox(width: 6),
+                                                if (wide &&
+                                                    screen.width >= 1350) ...[
+                                                  Text(
+                                                    '执行设备',
+                                                    style: TextStyle(
+                                                      color: colors
+                                                          .onSurfaceVariant,
+                                                      fontSize: 13,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                ],
+                                                Flexible(
+                                                  child: Text(
+                                                    current.automatic
+                                                        ? '自动推荐'
+                                                        : wide
+                                                        ? book.execution.name(
+                                                            current.execution,
+                                                          )
+                                                        : book.execution
+                                                              .name(
+                                                                current
+                                                                    .execution,
+                                                              )
+                                                              .split(' · ')
+                                                              .first,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: wide
+                                                        ? TextStyle(
+                                                            fontSize: 13,
+                                                            color: colors
+                                                                .onSurface,
+                                                          )
+                                                        : null,
+                                                  ),
+                                                ),
+                                                if (wide)
+                                                  const Icon(
+                                                    Icons.expand_more,
+                                                    size: 15,
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    if (tab == 0 && (!wide || folded)) ...[
+                                      IconButton(
+                                        tooltip: '新对话',
+                                        onPressed: () => create(),
+                                        icon: const Icon(
+                                          Icons.edit_square,
+                                          size: 20,
+                                        ),
+                                      ),
+                                    ],
+                                    if (canInspect)
+                                      IconButton(
+                                        tooltip: inspect ? '收起辅助栏' : '展开辅助栏',
+                                        onPressed: toggleInspector,
+                                        icon: const Icon(
+                                          Icons.vertical_split_outlined,
+                                        ),
+                                      ),
+                                    if (tab == 4 || tab == 1 && wide) ...[
+                                      IconButton(
+                                        tooltip: '活动',
+                                        onPressed: () => go(2),
+                                        icon: const Icon(Icons.history),
+                                      ),
+                                      if (!wide)
+                                        IconButton(
+                                          tooltip: '设置',
+                                          onPressed: () => go(3),
+                                          icon: const Icon(
+                                            Icons.settings_outlined,
+                                          ),
+                                        ),
+                                    ],
+                                    if (tab == 1 &&
+                                        !detail &&
+                                        !wide &&
+                                        pairing == null)
+                                      IconButton(
+                                        tooltip: '设置',
+                                        onPressed: () => go(3),
+                                        icon: const Icon(Icons.more_horiz),
+                                      ),
                                   ],
                                 ),
+                              ),
+                              if (tab == 0 &&
+                                  current.creator.isNotEmpty &&
+                                  current.creator != book.execution.self)
+                                Text(
+                                  '创建于 ${book.execution.name(current.creator, current.creatorName)}',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              if (wide) const Divider(height: 1),
+                              if (!short && widget.shareBanner != null)
+                                Row(
+                                  children: [
+                                    Expanded(child: widget.shareBanner!),
+                                    IconButton(
+                                      tooltip: '带入助手',
+                                      icon: const Icon(
+                                        Icons.auto_awesome_outlined,
+                                      ),
+                                      onPressed: () {
+                                        if (book.active != null) return;
+                                        create();
+                                        current.draft =
+                                            widget.inbox?.rows
+                                                .where((r) => r['text'] != null)
+                                                .map((r) => r['text'])
+                                                .join('\n') ??
+                                            '';
+                                        book.save();
+                                      },
+                                    ),
+                                  ],
+                                ),
+                              if (showTransfers && !(short && tab == 0))
+                                Material(
+                                  color: colors.primaryContainer,
+                                  child: ListTile(
+                                    dense: true,
+                                    leading: const Icon(Icons.swap_vert),
+                                    title: Text(transferLabel),
+                                    subtitle:
+                                        !waiting &&
+                                            widget.inbox?.jobs.isNotEmpty ==
+                                                true
+                                        ? Text(
+                                            widget.inbox!.running.length > 1
+                                                ? '正在向 ${widget.inbox!.running.map((j) => j.target).toSet().length} 台设备发送 · ${widget.inbox!.running.length} 个任务'
+                                                : (widget.inbox!.active ??
+                                                          widget
+                                                              .inbox!
+                                                              .jobs
+                                                              .first)
+                                                      .progress,
+                                          )
+                                        : null,
+                                    onTap: showTransfer,
+                                  ),
+                                ),
+                              if (book.warning != null)
+                                Text(
+                                  book.warning!,
+                                  style: TextStyle(color: colors.error),
+                                ),
+                              if (tab == 0 &&
+                                  book.active != null &&
+                                  current != book.active)
+                                TextButton(
+                                  onPressed: () => open(book.active!),
+                                  child: const Text('另一对话正在生成 · 返回查看'),
+                                ),
+                              Expanded(
+                                child: book.loading
+                                    ? const Center(
+                                        child: CircularProgressIndicator(),
+                                      )
+                                    : Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          // Retain only the current, idle conversation. Leaving a draft or a
+                                          // queued send must still dispose the editor and its pending callbacks.
+                                          if (tab == 0 ||
+                                              (current.messages.isNotEmpty &&
+                                                  !current.busy &&
+                                                  current.draft.isEmpty))
+                                            Visibility(
+                                              visible: tab == 0,
+                                              maintainState: true,
+                                              child: Chat(
+                                                key: ObjectKey(current),
+                                                topic: current,
+                                                peers: widget.peers,
+                                                book: book,
+                                                taskCard: assistantCard,
+                                                quick: quick,
+                                                inbox: widget.inbox,
+                                                deviceStrip: wide
+                                                    ? null
+                                                    : deviceStrip(),
+                                                handoff:
+                                                    widget.directories == null
+                                                    ? null
+                                                    : shareConversation,
+                                                shortcuts:
+                                                    widget.directories == null
+                                                    ? null
+                                                    : (tab) => openAutomation(
+                                                        context,
+                                                        widget
+                                                            .directories!
+                                                            .tasks,
+                                                        tab: tab,
+                                                      ),
+                                                lastRows: () => lastRows(),
+                                                localAsk: canRunLocally,
+                                                chooseAgent: switchAgent,
+                                                agentKey: wide
+                                                    ? agentKey
+                                                    : null,
+                                                chooseDevice: chooseDevice,
+                                                targetKey: targetKey,
+                                                modelKey: modelKey,
+                                                deviceIcon: target == null
+                                                    ? Icons.devices_outlined
+                                                    : _deviceIcon(target),
+                                                chooseFiles:
+                                                    widget.directories == null
+                                                    ? null
+                                                    : chooseFiles,
+                                                device:
+                                                    current.filePeers.isNotEmpty
+                                                    ? '文件 · ${current.filePeers.length} 台'
+                                                    : current.route?['peer'] !=
+                                                          null
+                                                    ? '远端对话'
+                                                    : current.route != null &&
+                                                          current.route?['tools'] !=
+                                                              true
+                                                    ? '仅对话'
+                                                    : switch (current.target) {
+                                                        '' =>
+                                                          current.autoTools
+                                                              ? '自动选择'
+                                                              : '仅对话',
+
+                                                        _ =>
+                                                          target?.cardName ??
+                                                              '${DeviceNames.text(current.target)} · 离线',
+                                                      },
+                                                model: book.selected,
+                                                chooseModel: configure,
+                                                submit: (text) {
+                                                  routeQuestion(text);
+                                                },
+                                                blocked: book.active != null,
+                                                cancel: book.cancel,
+                                                version: book.version,
+                                                replay: (turn, text) {
+                                                  if (turn.summary != null) {
+                                                    notice('历史操作不可重放，请重新输入指令');
+                                                    return;
+                                                  }
+                                                  if (book.execution.remote(
+                                                    current,
+                                                  )) {
+                                                    book.send(
+                                                      text,
+                                                      null,
+                                                      replacing: turn,
+                                                      plainOnly: true,
+                                                    );
+                                                    return;
+                                                  }
+                                                  if (turn.toolName ==
+                                                          ToolSpec.devices.id ||
+                                                      classifyAsk(text) ==
+                                                          AskKind.devices) {
+                                                    answerDevices(
+                                                      text,
+                                                      replacing: turn,
+                                                    );
+                                                    return;
+                                                  }
+                                                  if (classifyAsk(text) !=
+                                                          AskKind.chat ||
+                                                      turn.result?['job'] !=
+                                                          null ||
+                                                      turn.result?['clipboard'] ==
+                                                          true) {
+                                                    notice('请从原任务继续，或重新输入操作。');
+                                                    return;
+                                                  }
+                                                  if (book.selected == null) {
+                                                    configure();
+                                                    return;
+                                                  }
+                                                  if (turn.target.isNotEmpty &&
+                                                      turn.target !=
+                                                          current.target) {
+                                                    showAppNotice(
+                                                      context,
+                                                      '请先切回该消息原来的目标设备',
+                                                    );
+                                                    return;
+                                                  }
+                                                  book.send(
+                                                    text,
+                                                    target == null
+                                                        ? null
+                                                        : widget.lan,
+                                                    replacing: turn,
+                                                    plainOnly: true,
+                                                  );
+                                                },
+                                              ),
+                                            ),
+                                          if (tab != 0)
+                                            tab == 5
+                                                ? ReceiveCenter(
+                                                    book,
+                                                    widget.inbox,
+                                                    widget.peers,
+                                                    widget.transfers,
+                                                  )
+                                                : tab == 6
+                                                ? TransferCenter(
+                                                    widget.inbox,
+                                                    widget.peers,
+                                                    widget.transfers,
+                                                    book.info,
+                                                    widget.transferTile,
+                                                    service: widget.directories,
+                                                    book: book,
+                                                    open: open,
+                                                    showAutomation:
+                                                        !wide || folded,
+                                                  )
+                                                : tab == 4
+                                                ? ListView(
+                                                    padding:
+                                                        const EdgeInsets.all(
+                                                          16,
+                                                        ),
+                                                    children: peerList(),
+                                                  )
+                                                : tab == 2 || tab == 7
+                                                ? InformationCenter(
+                                                    book,
+                                                    widget.lan,
+                                                    widget.directories,
+                                                    widget.peers,
+                                                    center,
+                                                    () => go(1),
+                                                    widget.onSend,
+                                                    key: ValueKey(tab),
+                                                    compact: tab == 2,
+                                                    searchFocus: tab == 7
+                                                        ? searchFocus
+                                                        : null,
+                                                    initialFilter: tab == 7
+                                                        ? initialFilter
+                                                        : '全部',
+                                                    onSearch: findItems,
+                                                    onInbox: () => go(5),
+                                                    inbox: widget.inbox,
+                                                    transfers: widget.transfers,
+                                                    transferTile:
+                                                        widget.transferTile,
+                                                    onOpen: open,
+                                                  )
+                                                : page(),
+                                        ],
+                                      ),
+                              ),
+                            ],
+                          ),
                         ),
+                        if (inspect) ...[
+                          splitter(false),
+                          SizedBox(
+                            width: right,
+                            child: previewFile == null
+                                ? inspector()
+                                : fileInspector(previewFile!),
+                          ),
+                        ],
                       ],
                     ),
                   ),
-                  if (inspect) ...[
-                    splitter(false),
-                    SizedBox(width: right, child: inspector()),
-                  ],
                 ],
               ),
             ),
@@ -1876,17 +2163,27 @@ class _TopicRowState extends State<_TopicRow> {
             dense: true,
             minLeadingWidth: 16,
             contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-            minTileHeight: wide ? 39 : null,
-            leading: wide && !t.busy && !t.pinned
-                ? null
-                : Icon(
-                    t.busy
-                        ? Icons.hourglass_top
-                        : t.pinned
-                        ? Icons.push_pin
-                        : Icons.chat_bubble_outline,
-                    size: 16,
-                  ),
+            minTileHeight: wide ? 38 : null,
+            titleTextStyle: wide
+                ? TextStyle(
+                    fontSize: 13.5,
+                    color: t == host.current
+                        ? host.colors.primary
+                        : host.colors.onSurface,
+                    fontWeight: t == host.current
+                        ? FontWeight.w600
+                        : FontWeight.w400,
+                  )
+                : null,
+            horizontalTitleGap: wide ? 10 : null,
+            leading: Icon(
+              t.busy
+                  ? Icons.hourglass_top
+                  : t.pinned
+                  ? Icons.push_pin
+                  : Icons.chat_bubble_outline,
+              size: 16,
+            ),
             title: Text(
               DeviceNames.present(t.title, mentions: true),
               maxLines: 1,
@@ -1895,10 +2192,16 @@ class _TopicRowState extends State<_TopicRow> {
             selected: t == host.current,
             selectedTileColor: host.colors.primaryContainer,
             shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(wide ? 8 : 12),
             ),
             subtitle: t.alternatives.isEmpty
-                ? null
+                ? t.creator.isNotEmpty && t.creator != host.book.execution.self
+                      ? Text(
+                          host.book.execution.name(t.creator, t.creatorName),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        )
+                      : null
                 : Text('含 ${t.alternatives.length} 条其他版本'),
             onTap: () => host.open(t),
             trailing: t.busy

@@ -256,6 +256,13 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
             return rows
           }
         }
+      case "openApp":
+        guard call.arguments as? String == "计算器",
+              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.calculator")
+        else { result(false); return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) {
+          app, _ in DispatchQueue.main.async { result(app != nil) }
+        }
       case "openLink":
         guard let value = call.arguments as? String, let url = URL(string: value),
               let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
@@ -264,7 +271,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
       case "openDocument":
         guard let args = call.arguments as? [String:String], let id = args["id"],
               id.utf8.count == 64, id.allSatisfy({ $0.isHexDigit }),
-              let ext = args["ext"], ["pdf","docx","xlsx","pptx","mp3","mp4","mov","m4a"].contains(ext)
+              let ext = args["ext"], ["png","jpg","jpeg","pdf","docx","xlsx","pptx","mp3","mp4","mov","m4a"].contains(ext)
               else { result(false); return }
         let source = root.appendingPathComponent("inbox/" + id + ".data")
         DispatchQueue.global(qos: .userInitiated).async {

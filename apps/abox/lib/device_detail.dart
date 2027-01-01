@@ -1,6 +1,7 @@
 part of 'workspace.dart';
 
 IconData _deviceIcon(Peer p) => switch (p.info?.platform) {
+  'Linux' => Icons.dns_outlined,
   'macOS' => Icons.laptop_mac,
   'Android' => Icons.phone_android,
   'iOS' => Icons.phone_iphone,
@@ -8,6 +9,7 @@ IconData _deviceIcon(Peer p) => switch (p.info?.platform) {
 };
 
 enum _Section {
+  management('管理'),
   permissions('权限'),
   sync('同步'),
   info('设备信息');
@@ -40,6 +42,10 @@ class _DeviceDetail extends StatefulWidget {
 }
 
 class _DeviceDetailState extends State<_DeviceDetail> {
+  bool get linux =>
+      p.info?.platform == 'Linux' &&
+      p.connected &&
+      workspace.directories != null;
   _Section section = _Section.permissions;
   bool showPolicies = false;
   late bool browse = widget.startFiles;
@@ -56,12 +62,140 @@ class _DeviceDetailState extends State<_DeviceDetail> {
   @override
   void didUpdateWidget(_DeviceDetail oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!linux && section == _Section.management ||
+        linux && section == _Section.sync) {
+      section = _Section.permissions;
+    }
     if (!p.connected ||
         p.session != oldWidget.peer.session ||
         workspace.directories != oldWidget.workspace.directories ||
         clips != oldWidget.workspace.clips) {
       browse = false;
     }
+  }
+
+  Future<void> editRoute() async {
+    final id = p.id;
+    var direction = p.direction;
+    var routes = p.addresses.join('\n');
+    String? note;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('直连设置'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(p.cardName),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 6,
+                    children: [
+                      for (final mode in const {
+                        'auto': '自动',
+                        'dial': '仅主动',
+                        'listen': '仅接收',
+                      }.entries)
+                        ChoiceChip(
+                          label: Text(mode.value),
+                          selected: direction == mode.key,
+                          onSelected: (_) => update(() => direction = mode.key),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Text(switch (direction) {
+                    'dial' => '只向指定地址发起连接。',
+                    'listen' => '等待对方发起连接。连接后仍可双向操作。',
+                    _ => '合并指定地址和自动发现的地址，启用中继时可自动回退。',
+                  }),
+                  if (direction != 'listen') ...[
+                    const SizedBox(height: 18),
+                    TextFormField(
+                      initialValue: routes,
+                      onChanged: (value) => routes = value,
+                      minLines: 2,
+                      maxLines: 6,
+                      autocorrect: false,
+                      decoration: const InputDecoration(
+                        labelText: '对方地址 · 每行一个',
+                        hintText: '192.168.1.8:17890\nmac.local:17890',
+                      ),
+                    ),
+                  ],
+                  if (note != null)
+                    Text(
+                      note!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  const SizedBox(height: 12),
+                  const Text('下次建立连接时生效。'),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                try {
+                  final list = direction == 'listen'
+                      ? p.addresses
+                      : directAddresses(routes);
+                  if (direction == 'dial' && list.isEmpty) {
+                    throw const FormatException('请填写对方地址');
+                  }
+                  final lan = workspace.lan;
+                  if (lan == null ||
+                      !lan.direct({
+                        'op': 'route',
+                        'peer': id,
+                        'route': {'direction': direction, 'addresses': list},
+                      })) {
+                    throw const FormatException('请检查地址和配对状态');
+                  }
+                  for (
+                    var i = 0;
+                    i < 30 && ctx.mounted && mounted && workspace.lan == lan;
+                    i++
+                  ) {
+                    await Future<void>.delayed(
+                      const Duration(milliseconds: 60),
+                    );
+                    if (!ctx.mounted || !mounted || workspace.lan != lan) {
+                      return;
+                    }
+                    if (lan.read().peers.any(
+                      (v) =>
+                          v.id == id &&
+                          v.direction == direction &&
+                          v.addresses.join('\n') == list.join('\n'),
+                    )) {
+                      Navigator.pop(ctx);
+                      return;
+                    }
+                  }
+                  throw const FormatException('保存失败，请重试');
+                } on FormatException catch (e) {
+                  if (ctx.mounted) update(() => note = e.message);
+                }
+              },
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   List<Widget> information() {
@@ -72,13 +206,36 @@ class _DeviceDetailState extends State<_DeviceDetail> {
         '系统版本': info == null ? '待更新' : '${info.platform} ${info.system}',
         '设备短 ID': p.suffix,
         '连接方式': p.status,
+        if (p.connected) '连接发起方': p.initiated ? '本机' : p.cardName,
         'ABox 版本': info?.app ?? '待更新',
+        if (widget.book.execution.capabilities(p.id) case final caps?)
+          '可用操作': [
+            if (caps.operations.contains('execute')) '运行助手',
+            if (caps.operations.contains('files')) '查询文件',
+            if (caps.operations.contains('transfer')) '传输',
+            if (caps.operations.contains('openFile')) '打开图片和 PDF',
+            if (caps.operations.contains('openLink')) '打开网页',
+            ...caps.apps,
+          ].join(' · '),
       }.entries)
         ListTile(
           contentPadding: EdgeInsets.zero,
           title: Text(row.key),
           subtitle: SelectableText(row.value),
         ),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('直连设置'),
+        subtitle: Text(
+          '${switch (p.direction) {
+            'dial' => '仅主动',
+            'listen' => '仅接收',
+            _ => '自动',
+          }} · ${p.addresses.length} 个指定地址',
+        ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: workspace.lan == null ? null : editRoute,
+      ),
       ExpansionTile(
         title: const Text('完整设备 ID'),
         children: [SelectableText(p.id)],
@@ -212,15 +369,22 @@ class _DeviceDetailState extends State<_DeviceDetail> {
           Icons.folder_open_outlined,
           workspace.directories != null && p.connected ? openFiles : null,
         ),
-        action(
-          pending ? '取消获取' : '获取剪贴板',
-          pending ? Icons.close : Icons.content_paste,
-          c == null || !p.connected || c.pending && !pending
-              ? null
-              : pending
-              ? () => c.cancel()
-              : () => c.fetch(p.id),
-        ),
+        if (linux)
+          action(
+            '远程管理',
+            Icons.tune,
+            () => setState(() => section = _Section.management),
+          )
+        else
+          action(
+            pending ? '取消获取' : '获取剪贴板',
+            pending ? Icons.close : Icons.content_paste,
+            c == null || !p.connected || c.pending && !pending
+                ? null
+                : pending
+                ? () => c.cancel()
+                : () => c.fetch(p.id),
+          ),
       ],
     );
   }
@@ -232,7 +396,9 @@ class _DeviceDetailState extends State<_DeviceDetail> {
     ),
     child: Row(
       children: [
-        for (final part in _Section.values)
+        for (final part in _Section.values.where(
+          (v) => linux ? v != _Section.sync : v != _Section.management,
+        ))
           Expanded(
             child: Semantics(
               selected: part == section,
@@ -458,10 +624,39 @@ class _DeviceDetailState extends State<_DeviceDetail> {
           ),
       ],
       label('共享范围'),
+      ServicePanel(widget.book, p.id),
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('打开文件、网页和应用'),
+        subtitle: const Text('已收图片和 PDF 可打开，HTTPS 网页每次核对域名'),
+        trailing: DropdownButton<String>(
+          value: widget.book.execution.openPolicy(p.id),
+          items: const [
+            DropdownMenuItem(value: 'ask', child: Text('每次询问')),
+            DropdownMenuItem(value: 'images', child: Text('自动打开图片')),
+            DropdownMenuItem(value: 'deny', child: Text('关闭')),
+          ],
+          onChanged: (v) {
+            if (v != null) {
+              setState(() => widget.book.execution.setOpenPolicy(p.id, v));
+            }
+          },
+        ),
+      ),
+
+      if (widget.book.execution.openPolicy(p.id) != 'deny')
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text('允许请求启动${widget.book.execution.localApps.single}'),
+          subtitle: const Text('每次在本机确认'),
+          value: widget.book.execution.sharesApp(p.id),
+          onChanged: (v) =>
+              setState(() => widget.book.execution.shareApp(p.id, v)),
+        ),
       ExpansionTile(
         tilePadding: EdgeInsets.zero,
-        title: const Text('智能体与模型调用'),
-        subtitle: const Text('按服务单独授权，仅本次连接有效'),
+        title: const Text('远程对话执行'),
+        subtitle: const Text('管理对方在本机执行对话的权限'),
         children: [AgentCenter(widget.book, peer: p, services: true)],
       ),
       if (workspace.directories != null) ...[
@@ -599,6 +794,26 @@ class _DeviceDetailState extends State<_DeviceDetail> {
               selector(),
               const SizedBox(height: 10),
               ...switch (section) {
+                _Section.management => [
+                  LinuxManagement(
+                    key: ValueKey((p.id, p.session)),
+                    request: (body) async {
+                      final service = workspace.directories!;
+                      final target = p;
+                      final result = await service.request(target, {
+                        'action': 'linux_admin',
+                        'root': '',
+                        'path': <String>[],
+                        'query': jsonEncode(body),
+                      });
+                      if (body['op'] == 'rename' &&
+                          result['authorized'] == true) {
+                        unawaited(service.refreshInfo(target));
+                      }
+                      return result;
+                    },
+                  ),
+                ],
                 _Section.permissions => policies(),
                 _Section.sync => synchronization(),
                 _Section.info => information(),

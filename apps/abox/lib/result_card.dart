@@ -8,10 +8,111 @@ import 'assist_router.dart';
 import 'chat.dart';
 import 'lan.dart';
 
+/// Immutable reference to one authorized result. A new job or a changed row
+/// must never inherit a previous selection or a pending drag.
+class ResultFile {
+  ResultFile(this.job, this.index, this.saved) : row = job['rows'][index];
+  final FileMatch job, row;
+  final int index;
+  final Map<int, Transfer> saved;
+  String get name => (row['path'] as String).split('/').last;
+  String? get picture {
+    final images = job['images'] as Map?;
+    if (images == null) return null;
+    // Previews are indexed by action, not by the order of the search hits.
+    final ops = job['actions'] as List?;
+    if (ops == null || ops.isEmpty) return images['$index'];
+    for (final key in images.keys) {
+      final i = int.tryParse(key.toString());
+      if (i == null || i < 0 || i >= ops.length || ops[i]['op'] != 'read') {
+        continue;
+      }
+      final source = ops[i]['row'];
+      if (source != null &&
+          source['path'] == row['path'] &&
+          source['peer'] == row['peer'] &&
+          source['hash'] == row['hash']) {
+        return images[key];
+      }
+    }
+    return null;
+  }
+
+  ResultFile at(int i) => ResultFile(job, i, saved);
+
+  // A new byte buffer on every rebuild defeats Flutter's image cache.
+  // Keep the provider only while its source row is alive. The remote image
+  // is already a thumbnail (at most 240px), shared by the list and preview.
+  static final _pictures = Expando<(String, MemoryImage)>();
+  MemoryImage? get previewImage {
+    final data = picture;
+    if (data == null) return null;
+    final old = _pictures[row];
+    if (old != null && old.$1 == data) return old.$2;
+    try {
+      final provider = MemoryImage(base64Decode(data));
+      _pictures[row] = (data, provider);
+      return provider;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Widget thumbnail(double width, double height) {
+    if (previewImage case final MemoryImage provider) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(4),
+        child: Image(
+          image: provider,
+          fit: BoxFit.cover,
+          width: width,
+          height: height,
+          errorBuilder: (_, _, _) => const Icon(Icons.broken_image_outlined),
+        ),
+      );
+    }
+    return SizedBox(
+      width: width,
+      height: height,
+      child: Icon(
+        Lan.systemDocument(name)
+            ? Icons.description_outlined
+            : Icons.insert_drive_file_outlined,
+        size: 21,
+      ),
+    );
+  }
+
+  Widget draggable(Widget child) => Draggable<ResultFile>(
+    data: this,
+    feedback: Material(
+      elevation: 5,
+      borderRadius: BorderRadius.circular(9),
+      child: Padding(
+        padding: const EdgeInsets.all(9),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            thumbnail(24, 30),
+            const SizedBox(width: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 210),
+              child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+          ],
+        ),
+      ),
+    ),
+    child: child,
+  );
+}
+
 class ResultCard extends StatefulWidget {
   const ResultCard({
     required this.job,
     this.undo,
+    this.inspect,
+    this.focused,
     this.saved = const {},
     this.openSaved,
     this.previewDocument,
@@ -27,6 +128,8 @@ class ResultCard extends StatefulWidget {
     super.key,
   });
   final FileMatch job;
+  final ValueChanged<ResultFile>? inspect;
+  final ResultFile? focused;
   final Map<int, Transfer> saved;
   final ValueChanged<Transfer>? openSaved;
   final ValueChanged<String>? previewDocument;
@@ -153,55 +256,116 @@ class _ResultCardState extends State<ResultCard> {
         if (previews?['$i'] is String) i,
     ];
     final gallery =
-        pictures.length > 1 && MediaQuery.sizeOf(context).width >= 900;
+        widget.inspect == null &&
+        pictures.length > 1 &&
+        MediaQuery.sizeOf(context).width >= 900;
     final show = all.take(visible);
+    final compact =
+        widget.inspect != null &&
+        !picking &&
+        !downloaded &&
+        !changes &&
+        !delivered &&
+        all.isNotEmpty;
+    String folder(FileMatch row) => (row['path'] as String)
+        .split('/')
+        .reversed
+        .skip(1)
+        .toList()
+        .reversed
+        .join('  ›  ');
+    final directory = compact ? folder(all.first) : '';
+    final common =
+        directory.isNotEmpty &&
+        all.every(
+          (r) => r['peer'] == all.first['peer'] && folder(r) == directory,
+        );
+    final total = compact
+        ? all.fold<int>(0, (sum, r) => sum + (r['size'] as int))
+        : 0;
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 8),
       clipBehavior: Clip.antiAlias,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        padding: EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: compact ? 0 : 8,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
-                Icon(
-                  Icons.check_circle_outline,
-                  size: 18,
-                  color: palette.primary,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    picking
-                        ? '已选 ${selected.length} / ${all.length} 项${selected.isEmpty ? "" : " · ${sizeText(pickedBytes)}"}'
-                        : '${downloaded
-                              ? "接收完成"
-                              : delivered
-                              ? "已送达"
-                              : changes
-                              ? "已完成"
-                              : "找到"} · ${downloaded ? widget.saved.length : all.length} 个文件${used > 0 ? " · $used 份重复" : ""}',
-                    style: Theme.of(context).textTheme.titleSmall,
+                if (compact) ...[
+                  Icon(
+                    common ? Icons.folder_outlined : Icons.search,
+                    size: 17,
+                    color: palette.onSurfaceVariant,
                   ),
-                ),
-                if (picking)
-                  TextButton(
-                    onPressed: () => setState(() {
-                      if (selected.length == all.length) {
-                        selected.clear();
-                      } else {
-                        selected.addAll(List.generate(all.length, (i) => i));
-                      }
-                    }),
-                    child: Text(selected.length == all.length ? '清除' : '全选'),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${common ? "$directory  ·  " : ""}${all.length} 个文件 · ${sizeText(total)}${used > 0 ? " · $used 份重复" : ""}',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: palette.onSurfaceVariant,
+                      ),
+                    ),
                   ),
+                  TextButton.icon(
+                    onPressed: disabled ? null : () => widget.submit('下载这些文件'),
+                    icon: const Icon(Icons.download_outlined, size: 16),
+                    label: const Text('全部下载'),
+                  ),
+                  IconButton(
+                    tooltip: '选择文件',
+                    onPressed: disabled
+                        ? null
+                        : () => setState(() => picking = true),
+                    icon: const Icon(Icons.checklist, size: 18),
+                  ),
+                ] else ...[
+                  Icon(
+                    Icons.check_circle_outline,
+                    size: 18,
+                    color: palette.primary,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      picking
+                          ? '已选 ${selected.length} / ${all.length} 项${selected.isEmpty ? "" : " · ${sizeText(pickedBytes)}"}'
+                          : '${downloaded
+                                ? "接收完成"
+                                : delivered
+                                ? "已送达"
+                                : changes
+                                ? "已完成"
+                                : "找到"} · ${downloaded ? widget.saved.length : all.length} 个文件${used > 0 ? " · $used 份重复" : ""}',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
+                  if (picking)
+                    TextButton(
+                      onPressed: () => setState(() {
+                        if (selected.length == all.length) {
+                          selected.clear();
+                        } else {
+                          selected.addAll(List.generate(all.length, (i) => i));
+                        }
+                      }),
+                      child: Text(selected.length == all.length ? '清除' : '全选'),
+                    ),
+                ],
                 if (!changes)
                   PopupMenuButton<String>(
                     tooltip: '更多文件操作',
                     enabled: !disabled && (!picking || selected.isNotEmpty),
                     onSelected: (action) {
                       switch (action) {
+                        case 'automate':
+                          widget.automate?.call();
                         case 'locate':
                           widget.locate?.call();
                         case 'send':
@@ -213,6 +377,11 @@ class _ResultCardState extends State<ResultCard> {
                       }
                     },
                     itemBuilder: (_) => [
+                      if (compact && widget.automate != null)
+                        const PopupMenuItem(
+                          value: 'automate',
+                          child: Text('设为自动化'),
+                        ),
                       if (downloaded && widget.locate != null)
                         const PopupMenuItem(
                           value: 'locate',
@@ -254,7 +423,7 @@ class _ResultCardState extends State<ResultCard> {
                     ),
                 ],
               ),
-            if (show.isNotEmpty) const Divider(height: 14),
+            if (show.isNotEmpty) Divider(height: compact ? 1 : 14),
             if (delivered) Text('已直传至 ${DeviceNames.text(job["target"])}'),
             if (folders != null && folders.isNotEmpty)
               Text(
@@ -307,6 +476,106 @@ class _ResultCardState extends State<ResultCard> {
                     picking = true;
                     if (!selected.add(i)) selected.remove(i);
                   });
+                  if (widget.inspect != null && !picking && !changes) {
+                    final f = ResultFile(job, i, widget.saved);
+                    final chosen = widget.focused?.row == r;
+                    final tile = Material(
+                      color: chosen
+                          ? palette.primaryContainer.withValues(alpha: .62)
+                          : Colors.transparent,
+                      child: InkWell(
+                        key: ValueKey('pick-${job["id"]}-$i'),
+                        onTap: () => widget.inspect!(f),
+                        onLongPress: disabled ? null : toggle,
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 52),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            border: Border(
+                              left: BorderSide(
+                                color: chosen
+                                    ? palette.primary
+                                    : Colors.transparent,
+                                width: 3,
+                              ),
+                              bottom: BorderSide(color: palette.outlineVariant),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              f.thumbnail(30, 38),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      f.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: chosen
+                                            ? palette.primary
+                                            : palette.onSurface,
+                                        fontWeight: chosen
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                      ),
+                                    ),
+                                    if (r['excerpt'] != null ||
+                                        r['duplicate'] == true ||
+                                        job['rows'].any(
+                                          (v) => v['peer'] != r['peer'],
+                                        ))
+                                      Text(
+                                        [
+                                          source?.cardName ??
+                                              DeviceNames.text(r['peer']),
+                                          if (r['duplicate'] == true) '内容相同',
+                                          if (r['excerpt'] != null)
+                                            r['excerpt'],
+                                        ].join(' · '),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall,
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              Text(
+                                sizeText(r['size']),
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                              const SizedBox(width: 7),
+                              IconButton(
+                                tooltip: received != null
+                                    ? '打开第${i + 1}项'
+                                    : '下载第${i + 1}项',
+                                icon: Icon(
+                                  received != null
+                                      ? Icons.open_in_new
+                                      : Icons.download_outlined,
+                                  size: 17,
+                                ),
+                                visualDensity: VisualDensity.compact,
+                                onPressed: received != null
+                                    ? open
+                                    : disabled
+                                    ? null
+                                    : () => widget.submit('下载第${i + 1}个文件'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                    return disabled ? tile : f.draggable(tile);
+                  }
                   return ListTile(
                     dense: true,
                     contentPadding: EdgeInsets.zero,
@@ -414,7 +683,7 @@ class _ResultCardState extends State<ResultCard> {
                 onPressed: widget.busy ? null : widget.analyze,
                 child: const Text('用模型分析摘录'),
               ),
-            if (!changes)
+            if (!changes && !compact)
               Wrap(
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,

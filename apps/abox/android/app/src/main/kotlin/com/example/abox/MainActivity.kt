@@ -223,6 +223,11 @@ class MainActivity : FlutterActivity() {
                     } else if (call.arguments == false) releaseMulticast()
                     result.success(null)
                 }
+                "openApp" -> result.success(runCatching {
+                    require(call.arguments == "计算器")
+                    startActivity(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALCULATOR))
+                    true
+                }.getOrDefault(false))
                 "openLink" -> result.success(runCatching {
                     val url = android.net.Uri.parse(call.arguments as String)
                     require(url.scheme in setOf("https", "http") && !url.host.isNullOrBlank() && url.userInfo == null)
@@ -234,7 +239,7 @@ class MainActivity : FlutterActivity() {
                         val id = requireNotNull(call.argument<String>("id"))
                         val ext = requireNotNull(call.argument<String>("ext"))
                         require(id.matches(Regex("[a-f0-9]{64}")) &&
-                            ext in setOf("pdf","docx","xlsx","pptx","mp3","mp4","mov","m4a"))
+                            ext in setOf("png","jpg","jpeg","pdf","docx","xlsx","pptx","mp3","mp4","mov","m4a"))
                         val dir = File(cacheDir, "received").apply { mkdirs() }
                         dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 86400000L }?.forEach { it.delete() }
                         val target = File(dir, "$id.$ext")

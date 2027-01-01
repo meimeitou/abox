@@ -3,7 +3,11 @@ import 'dart:async';
 import 'receipt_versions.dart';
 
 import 'dart:isolate';
-import 'dart:typed_data' show BytesBuilder;
+
+import 'package:html/parser.dart' as html;
+import 'package:html/dom.dart' as dom;
+
+import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:sqflite/sqflite.dart' as sql;
@@ -19,7 +23,14 @@ import 'package:material_ui/material_ui.dart';
 import 'conversations.dart';
 import 'space_index.dart';
 import 'sensitive.dart';
-import 'assist_router.dart' show FileInstruction;
+import 'assist_router.dart'
+    show
+        FileInstruction,
+        classifyAsk,
+        AskKind,
+        choosePeers,
+        asksForDeviceList,
+        forbidsAction;
 import 'sync_history.dart';
 import 'lan.dart';
 import 'request_broker.dart';
@@ -48,6 +59,9 @@ part 'flow_pool.dart';
 part 'dispatch.dart';
 part 'library_sync.dart';
 part 'sync_center.dart';
+part 'execution_tools.dart';
+part 'open_tools.dart';
+part 'service_reader.dart';
 
 typedef Entry = Map<String, dynamic>;
 const folders = MethodChannel('abox/lan');
@@ -146,9 +160,11 @@ Future<Entry> previewFile(File file, String name) async {
   if (!{'png', 'jpg', 'jpeg', 'webp', 'gif'}.contains(ext)) {
     throw '暂不支持此格式，请下载后查看';
   }
-  final buffer = await ui.ImmutableBuffer.fromUint8List(
-    await file.readAsBytes(),
-  );
+  return previewImage(await file.readAsBytes());
+}
+
+Future<Entry> previewImage(Uint8List bytes) async {
+  final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
   try {
     final descriptor = await ui.ImageDescriptor.encoded(buffer);
     try {
@@ -216,6 +232,10 @@ bool validListing(Entry query, Entry result) {
 class DirectoryService {
   DirectoryService(this.lan, this.book, this.context) {
     book.agents.mesh.reviewSync = _reviewConfig;
+    book.execution.tools = executeTools;
+    book.execution.dispatchOpen = dispatchOpen;
+    book.execution.recoverFile = recoverFile;
+    book.services.read = readPublished;
   }
 
   Future<bool> _reviewConfig(String peer, bool Function() valid) async {
@@ -267,6 +287,10 @@ class DirectoryService {
     workspace.stop();
     library.stop();
     book.agents.mesh.reviewSync = null;
+    book.execution.dispatchOpen = null;
+    book.execution.recoverFile = null;
+    book.services.read = null;
+    book.execution.tools = null;
     book.agents.mesh.stop();
     sync.stop();
     pending.close();
@@ -338,6 +362,8 @@ class DirectoryService {
         q['action'].startsWith('workspace_') ||
         q['action'] == 'agent_rpc' ||
         q['action'] == 'device_info' ||
+        q['action'] == 'linux_admin' ||
+        q['action'] == 'linux_files' ||
         q['action'].startsWith('library_') ||
         q['action'].startsWith('sync_')) {
       return result;
@@ -404,6 +430,14 @@ class DirectoryService {
       await workspace.serve(e);
       return;
     }
+    if (action == 'linux_admin' || action == 'linux_files') {
+      lan.clip({
+        'op': 'serve',
+        'id': id,
+        'result': {'error': '仅支持 Linux 无界面客户端'},
+      });
+      return;
+    }
     if (action == 'agent_rpc') {
       if (closed || !lan.clip({'op': 'pending', 'id': id})) return;
       Entry reply;
@@ -456,7 +490,24 @@ class DirectoryService {
       Entry? info;
       try {
         if (permitted()) {
-          info = await folders.invokeMapMethod<String, dynamic>('deviceInfo');
+          if (Platform.isWindows) {
+            // The Windows runner has no mobile folder plugin. Only advertise
+            // platform data, never the account or the machine's network name.
+            info = {
+              'platform': 'Windows',
+              'model': DeviceNames.localName,
+              'system':
+                  RegExp(r'\d+(?:\.\d+)+')
+                      .firstMatch(Platform.operatingSystemVersion)?[0] ??
+                  '桌面版',
+              'app': const String.fromEnvironment(
+                'FLUTTER_APP_VERSION',
+                defaultValue: '桌面版',
+              ),
+            };
+          } else {
+            info = await folders.invokeMapMethod<String, dynamic>('deviceInfo');
+          }
         }
       } catch (_) {
         /* Unavailable on old native hosts. */

@@ -257,7 +257,7 @@ extension SmartFlow on Automation {
     final planner = FilePlanRun(book, []);
     final answer = await planner.modelPlan(
       p,
-      book.current.route,
+      book.current.modelRoute,
       task: Pipeline.prompt(q),
       proposal: true,
     );

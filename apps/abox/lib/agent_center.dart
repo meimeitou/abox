@@ -112,6 +112,27 @@ class _Center extends State<AgentCenter> {
     var name = (b?['label'] ?? '').toString() + (duplicate ? ' 副本' : '');
     String system = b?['system'] ?? '', description = b?['description'] ?? '';
     bool tools = b?['tools'] ?? false;
+    String executor = b?['executor'] ?? '';
+    final refs = <String, String>{};
+    final prompt = TextEditingController(
+      text: system.replaceAllMapped(ExecutionLocation.ref, (match) {
+        final tag = '@${book.execution.name(match[2], match[1])}';
+        refs[tag] = match[2]!;
+        return tag;
+      }),
+    );
+    final devices = {...mesh.online.keys, ...DeviceNames.models.keys};
+    Future<String?> selectDevice(BuildContext c, bool local) =>
+        sheet<String>(c, local ? '默认执行设备' : '引用设备', [
+          if (local) option('', '当前设备', '跟随新对话', Icons.devices),
+          for (final key in devices)
+            option(
+              key,
+              book.execution.name(key),
+              mesh.online.containsKey(key) ? '在线' : '离线',
+              Icons.computer,
+            ),
+        ]);
     bool preferred = id != null && !duplicate && settings.defaultAgent == id;
     bool memory = id != null && !settings.memoryOff.contains(id);
     var p = book.find(b?['model'] ?? book.defaultId) ?? book.profiles.first;
@@ -162,7 +183,7 @@ class _Center extends State<AgentCenter> {
                   },
                 ),
                 TextFormField(
-                  initialValue: system,
+                  controller: prompt,
                   decoration: const InputDecoration(
                     labelText: '系统提示词',
                     hintText: '例如，按主题整理资料，注明来源。',
@@ -170,12 +191,53 @@ class _Center extends State<AgentCenter> {
                   minLines: 3,
                   maxLines: 6,
                   maxLength: 2000,
-                  onChanged: (v) => system = v,
+                ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    icon: const Icon(Icons.alternate_email),
+                    label: const Text('引用设备'),
+                    onPressed: () async {
+                      final key = await selectDevice(ctx, false);
+                      if (key == null || !ctx.mounted) return;
+                      final tag = '@${book.execution.name(key)}';
+                      refs[tag] = key;
+                      final range = prompt.selection;
+                      final offset = range.isValid
+                          ? range.start
+                          : prompt.text.length;
+                      prompt.value = TextEditingValue(
+                        text: prompt.text.replaceRange(
+                          offset,
+                          range.isValid ? range.end : offset,
+                          '$tag ',
+                        ),
+                        selection: TextSelection.collapsed(
+                          offset: offset + tag.length + 1,
+                        ),
+                      );
+                      redraw(() => tools = true);
+                    },
+                  ),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('默认执行设备'),
+                  subtitle: Text(
+                    executor.isEmpty ? '当前设备' : book.execution.name(executor),
+                  ),
+                  trailing: const Icon(Icons.expand_more),
+                  onTap: () async {
+                    final key = await selectDevice(ctx, true);
+                    if (key != null && ctx.mounted) {
+                      redraw(() => executor = key);
+                    }
+                  },
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('允许本机使用设备工具'),
-                  subtitle: const Text('需单独授权设备。委托时可规划文件操作。'),
+                  title: const Text('允许使用设备工具'),
+                  subtitle: const Text('执行时检查目标设备权限。'),
                   value: tools,
                   onChanged: (v) => redraw(() => tools = v),
                 ),
@@ -211,7 +273,21 @@ class _Center extends State<AgentCenter> {
         ),
       ),
     );
+    system = prompt.text;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      prompt.dispose();
+    });
+    for (final e in refs.entries) {
+      system = system.replaceAll(
+        e.key,
+        '@[${e.key.substring(1).split(" · ").first.replaceAll("]", "")}](${e.value})',
+      );
+    }
     if (!mounted || ok != true) return;
+    if (system.length > 8192) {
+      note('引用过多，请缩短提示词');
+      return;
+    }
     if (book.find(p.id) == null ||
         (id != null && settings.version(id) != rev)) {
       note('配置已变化，请重新打开');
@@ -223,6 +299,7 @@ class _Center extends State<AgentCenter> {
       p.id,
       id: duplicate ? null : id,
       tools: tools,
+      executor: executor,
       description: description,
     );
     if (preferred) {
@@ -292,40 +369,6 @@ class _Center extends State<AgentCenter> {
     child: Text(text, style: Theme.of(context).textTheme.titleMedium),
   );
   Future<void> runAgent(String id, Json b, Profile p) async {
-    final remotes = {
-      for (final e in mesh.discovered.entries)
-        for (final o in e.value)
-          if (o['id'] == id && mesh.online.containsKey(e.key)) e.key: o,
-    };
-    if (remotes.isNotEmpty) {
-      final choice = phoneLayout(context)
-          ? await pickOne<String>(context, '选择运行设备', [
-              PickItem('local', '在本机运行', Icons.devices, detail: p.service),
-              for (final peer in remotes.keys)
-                PickItem(
-                  peer,
-                  mesh.online[peer]!.cardName,
-                  Icons.smart_toy_outlined,
-                  detail: '委托已授权的远端智能体',
-                  online: true,
-                ),
-            ])
-          : await sheet<String>(context, '选择运行设备', [
-              option('local', '在本机运行', p.service, Icons.devices),
-              for (final peer in remotes.keys)
-                option(
-                  peer,
-                  mesh.online[peer]!.cardName,
-                  '委托已授权的远端智能体',
-                  Icons.smart_toy_outlined,
-                ),
-            ]);
-      if (!mounted || choice == null) return;
-      if (choice != 'local') {
-        await invoke(choice, remotes[choice]!);
-        return;
-      }
-    }
     if (mounted) start({...b, 'id': id, 'profile': p.id});
   }
 
@@ -539,7 +582,9 @@ class _Center extends State<AgentCenter> {
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: SelectableText(
-                  (b['system'] ?? '').isEmpty ? '尚未设置角色指令' : b['system'],
+                  (b['system'] ?? '').isEmpty
+                      ? '尚未设置角色指令'
+                      : ExecutionLocation.render(b['system']),
                   style: const TextStyle(height: 1.75),
                 ),
               ),
@@ -584,58 +629,10 @@ class _Center extends State<AgentCenter> {
     );
   }
 
-  Future<void> invoke(String peer, Json offer) async {
-    final String key = offer['id'];
-    final remote = key.startsWith('a:');
-    Json? local;
-    if (!remote && settings.agents.isNotEmpty) {
-      final choice = await sheet<String>(context, '本机提示词', [
-        option('chat', '通用对话', '不使用智能体提示词', Icons.chat_bubble_outline),
-        for (final id in settings.agents)
-          option(
-            id,
-            settings.body(id)!['label'],
-            '发送提示词给远端模型',
-            Icons.smart_toy_outlined,
-          ),
-      ]);
-      if (!mounted || choice == null) return;
-      local = settings.body(choice);
-    }
-    if (!await confirm(
-          remote ? '委托远端智能体？' : '借用远端模型？',
-          '本话题的问题与上下文将发送到 ${mesh.online[peer]?.cardName} 和其模型服务 ${offer["endpoint"]}。可能消耗对方额度。\n${remote ? "使用对方的提示词和模型。" : "使用本机提示词。"}不授予设备工具权限。',
-        ) ||
-        !mounted) {
-      return;
-    }
-    start({
-      'peer': peer,
-      'id': key,
-      'label':
-          '${local?["label"] ?? offer["label"]} · ${remote ? "远端智能体" : "远端模型"}',
-      'rev': offer['rev'],
-      'system': local?['system'] ?? '',
-    });
-  }
-
-  Widget devicePanel(Peer p) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (widget.services)
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              icon: const Icon(Icons.refresh),
-              label: const Text('刷新可用服务'),
-              onPressed: p.connected ? () => mesh.refresh(p.id) : null,
-            ),
-          ),
-        ...device(p.id),
-      ],
-    );
-  }
+  Widget devicePanel(Peer p) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: device(p.id),
+  );
 
   List<Widget> configuration(Peer peer) {
     final id = peer.id;
@@ -732,31 +729,15 @@ class _Center extends State<AgentCenter> {
     final p = mesh.online[peer];
     final active = p != null;
     final grants = mesh.grants[peer] ?? {};
-    final offers = mesh.discovered[peer] ?? [];
+    final all = p != null && book.tools.allGranted(peer, p.session);
     return [
       if (!widget.services) ...configuration(widget.peer!),
-      if (widget.services) ...[
-        heading('使用对方的服务'),
-        if (offers.isEmpty)
-          const ListTile(
-            title: Text('暂无可用服务'),
-            subtitle: Text('在对方设备允许调用后，点上方刷新。'),
-          ),
-        for (final o in offers)
-          ListTile(
-            key: ValueKey('invoke-${o["id"]}'),
-            leading: Icon(
-              o['id'].startsWith('a:')
-                  ? Icons.smart_toy_outlined
-                  : Icons.memory,
-            ),
-            title: Text(o['label']),
-            subtitle: Text(
-              '${o["id"].startsWith("a:") ? "委托智能体" : "借用模型"} · ${o["model"]}',
-            ),
-            trailing: const Icon(Icons.arrow_forward),
-            onTap: () => invoke(peer, o),
-          ),
+      if (widget.services && all)
+        const ListTile(
+          title: Text('已允许在本机执行对话'),
+          subtitle: Text('关闭设备的全部允许后，可逐项授权。'),
+        ),
+      if (widget.services && !all) ...[
         heading('本次连接允许对方调用'),
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 14),

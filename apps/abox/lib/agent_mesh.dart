@@ -103,6 +103,9 @@ class AgentMesh {
 
   void disconnect(String id) {
     online.remove(id);
+    book.execution._caps.remove(id);
+    book.execution._advertised.remove(id);
+    book.execution._watch?.wake();
     grants.remove(id);
     discovered.remove(id);
     _reset(id);
@@ -123,6 +126,7 @@ class AgentMesh {
   }
 
   void invalidate(String id) {
+    book.services.invalidate(id);
     for (final e in grants.entries) {
       final ids = e.value
           .where(
@@ -340,10 +344,37 @@ class AgentMesh {
         !book.loading &&
         !book.storageUnavailable;
     if (!valid()) throw '设备离线';
+    if (q['op'] == 'serviceRead') return book.services.serve(id, session, q);
+    if (q['op'] == 'runEvent') return book.execution._watch?.event(id, q) ?? {};
+    if (q['op'] == 'capabilities') {
+      return book.execution.updateCapabilities(id, q);
+    }
+    if (q['op'] == 'openReceipt') return book.execution.onReceipt(id, q);
+    if (q['op'] == 'openRequest' ||
+        q['op'] == 'openStatus' ||
+        q['op'] == 'openCancel') {
+      return book.execution.receiveOpen(id, q);
+    }
     final allowed = grants[id] ?? <String>{};
     final sync = settings.peers.contains(id);
-    final String key = q['id'] ?? '';
+    final String? service = q['op'] == 'start' ? q['service'] : null;
+    final binding = service == null ? null : book.services.lookup(id, service);
+    if (service != null &&
+        (binding?['kind'] != 'model' || q.containsKey('id'))) {
+      throw '模型未授权';
+    }
+    final String key = binding != null
+        ? 'm:${binding["resource"]}'
+        : q['id'] ?? '';
     final p = profile(key);
+    if (const {
+      'executors',
+      'execute',
+      'readRun',
+      'stopRun',
+    }.contains(q['op'])) {
+      return book.execution.receive(id, q);
+    }
     switch (q['op']) {
       case 'catalog':
         final requested = q['sync'] == true;
@@ -391,7 +422,10 @@ class AgentMesh {
             'apiKey': book._keys[key.substring(2)],
         };
       case 'start':
-        if (p == null || !allowed.contains(key) || stamp(key, p) != q['rev']) {
+        bool granted() => service != null
+            ? identical(binding, book.services.lookup(id, service))
+            : allowed.contains(key) && p != null && stamp(key, p) == q['rev'];
+        if (p == null || !granted()) {
           throw '调用未授权或版本已变更';
         }
         if (_hosts.containsKey(id) || _hosts.length >= 3) throw '远端正在处理另一项任务';
@@ -408,14 +442,18 @@ class AgentMesh {
         if (history.length > Topic.remoteHistoryLimit) throw '上下文过长';
         final secret = await book.token(p);
         if (!valid() ||
-            !allowed.contains(key) ||
+            !granted() ||
             book.find(p.id) != p ||
             secret == null ||
             _hosts.containsKey(id) ||
-            stamp(key, p) != q['rev']) {
+            _hosts.length >= 3) {
           throw '模型未配置或授权已撤销';
         }
-        final host = _Hosted(key);
+        final host = _Hosted(
+          key,
+          service,
+          book.execution.portFactory?.call() ?? NativeAgent.open(),
+        );
         try {
           final ok = host.port.agent({
             'action': 'start',
@@ -442,7 +480,9 @@ class AgentMesh {
         final host = _hosts[id];
         if (host == null ||
             host.ticket != q['ticket'] ||
-            !allowed.contains(host.resource)) {
+            (host.service == null
+                ? !allowed.contains(host.resource)
+                : book.services.lookup(id, host.service!) == null)) {
           throw '调用结束或授权已撤销';
         }
         if (q['op'] == 'cancel') {
@@ -483,13 +523,14 @@ class AgentMesh {
 }
 
 class _Hosted {
-  _Hosted(this.resource);
+  _Hosted(this.resource, this.service, this.port);
+  final String? service;
   final String resource;
   final ticket = _id();
-  final port = NativeAgent.open();
+  final AgentPort port;
   DateTime touched = DateTime.now();
   void close() {
     port.agent({'action': 'cancel'});
-    port.close();
+    if (port is NativeAgent) (port as NativeAgent).close();
   }
 }

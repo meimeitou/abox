@@ -237,6 +237,13 @@ class _PickRow<T> extends StatelessWidget {
   }
 }
 
+Rect? _anchorRect(GlobalKey? anchor) {
+  final box = anchor?.currentContext?.findRenderObject();
+  if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+  final point = box.localToGlobal(Offset.zero);
+  return point.isFinite ? point & box.size : null;
+}
+
 // The same choices live in a sheet on phones and in a menu next to
 // the invoking control on a desktop. Layout uses the actual menu height.
 class _PickerPosition extends SingleChildLayoutDelegate {
@@ -278,10 +285,9 @@ Future<T?> pickerPanel<T>(
   bool end = false,
 }) {
   if (phoneLayout(context)) return phonePanel<T>(context, title, content);
-  final box = anchor?.currentContext?.findRenderObject();
-  final rect = box is RenderBox && box.attached && box.hasSize
-      ? box.localToGlobal(Offset.zero) & box.size
-      : null;
+  final rect = _anchorRect(anchor);
+  var position = rect;
+  var windowSize = MediaQuery.sizeOf(context);
   return showDialog<T>(
     context: context,
     useSafeArea: false,
@@ -335,9 +341,25 @@ Future<T?> pickerPanel<T>(
                 child: menu,
               ),
             )
-          : CustomSingleChildLayout(
-              delegate: _PickerPosition(rect, end),
-              child: menu,
+          : StatefulBuilder(
+              builder: (context, refresh) {
+                final size = MediaQuery.sizeOf(context);
+                if (size != windowSize) {
+                  windowSize = size;
+                  // Wait until the underlying toolbar has adopted its new size.
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!context.mounted) return;
+                    final next = _anchorRect(anchor);
+                    if (next != null && next != position) {
+                      refresh(() => position = next);
+                    }
+                  });
+                }
+                return CustomSingleChildLayout(
+                  delegate: _PickerPosition(position!, end),
+                  child: menu,
+                );
+              },
             );
     },
   );
@@ -501,7 +523,9 @@ class _ModelChoicesState extends State<_ModelChoices> {
                     ),
                   ),
                   Text(
-                    Profile.windows[p.window] ?? '',
+                    p.id.startsWith('service/')
+                        ? '共享'
+                        : Profile.windows[p.window] ?? '',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ],

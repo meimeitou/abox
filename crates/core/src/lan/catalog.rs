@@ -4,6 +4,7 @@ use super::*;
 #[path = "sync_blocks.rs"]
 mod blocks;
 use serde_json::{Value, json};
+pub(in crate::lan) const CONTROL: &[u8; 4] = b"RPC1";
 pub(in crate::lan) const MAGIC: &[u8; 4] = b"DIR1";
 const MAX_REPLY: usize = 350 * 1024;
 #[derive(Serialize, Deserialize, Clone)]
@@ -121,6 +122,13 @@ impl Query {
                         && self.path.len() == 1
                         && self.query.parse::<u64>().is_ok_and(|n| n <= 16 << 30)
                 }
+                "linux_files" => scoped && self.offset == 0 && (1..=16384).contains(&self.query.len()),
+                "linux_admin" => {
+                    self.root.is_empty()
+                        && self.path.is_empty()
+                        && self.offset == 0
+                        && (1..=4096).contains(&self.query.len())
+                }
                 "agent_rpc" => {
                     self.root.is_empty()
                         && self.path.is_empty()
@@ -184,6 +192,7 @@ impl Board {
         files: Files,
         mut tx: SendStream,
         mut rx: RecvStream,
+        control: bool,
     ) -> Result<()> {
         let mut size = [0; 4];
         timeout(FIRST, rx.read_exact(&mut size)).await??;
@@ -192,6 +201,7 @@ impl Board {
         let mut buf = vec![0; n];
         timeout(FIRST, rx.read_exact(&mut buf)).await??;
         let request: Query = serde_json::from_slice(&buf)?;
+        ensure!(control == (request.action == "agent_rpc"));
         ensure!(request.valid() && (request.action != "sync_delta" || request.path.len() == 1));
         let result = tokio::select! {
            _=tx.stopped()=>return Ok(()),
@@ -342,7 +352,12 @@ impl Board {
                 None
             };
             let data = serde_json::to_vec(&query)?;
-            tx.write_all(MAGIC).await?;
+            tx.write_all(if query.action == "agent_rpc" {
+                CONTROL
+            } else {
+                MAGIC
+            })
+            .await?;
             tx.write_all(&(data.len() as u32).to_be_bytes()).await?;
             tx.write_all(&data).await?;
             let mut kind = [0];
@@ -438,7 +453,7 @@ impl Board {
             });
             let (notify, tid) = oneshot::channel();
             let requested = Some(files::Requested {
-                task_resume: query.action == "task_fetch",
+                task_resume: matches!(query.action.as_str(), "task_fetch" | "download"),
                 name: query.path.last().unwrap(),
                 digest: (query.action == "library_file" && query.path.len() == 2)
                     .then(|| query.path[0].as_str()),

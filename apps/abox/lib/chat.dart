@@ -17,6 +17,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_notice.dart';
+import 'services_panel.dart';
 
 import 'input_fields.dart';
 import 'mobile_picker.dart';
@@ -130,6 +131,7 @@ class Chat extends StatefulWidget {
     this.chooseFiles,
     required this.chooseDevice,
     this.targetKey,
+    this.agentKey,
     this.modelKey,
     required this.chooseModel,
     required this.submit,
@@ -151,7 +153,7 @@ class Chat extends StatefulWidget {
   final Topic topic;
   final String device;
   final IconData deviceIcon;
-  final Key? targetKey, modelKey;
+  final Key? targetKey, modelKey, agentKey;
   final Profile? model;
   final ValueChanged<String> submit;
   final VoidCallback? chooseAgent, chooseFiles;
@@ -196,6 +198,15 @@ class _ChatState extends State<Chat> {
   @override
   void didUpdateWidget(Chat oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (topic.restoreDraft) {
+      topic.restoreDraft = false;
+      if (draft.text.isEmpty) {
+        draft.value = TextEditingValue(
+          text: topic.draft,
+          selection: TextSelection.collapsed(offset: topic.draft.length),
+        );
+      }
+    }
     final latest = topic.messages.lastOrNull?.id;
     if (latest != last) {
       last = latest;
@@ -295,6 +306,10 @@ class _ChatState extends State<Chat> {
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
     ),
   );
+  bool get workbench => widget.agentKey != null && !mobile;
+  String assistantName(Turn turn) => workbench
+      ? (turn.origin?['agentName'] ?? topic.agentName ?? 'ABox 助手')
+      : 'ABox 助手';
   Widget bubble(String text) => Align(
     alignment: Alignment.centerRight,
     child: Container(
@@ -303,8 +318,15 @@ class _ChatState extends State<Chat> {
       ),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
       decoration: BoxDecoration(
-        color: c.surfaceContainer,
-        borderRadius: BorderRadius.circular(17),
+        color: workbench ? c.primaryContainer : c.surfaceContainer,
+        borderRadius: workbench
+            ? const BorderRadius.only(
+                topLeft: Radius.circular(15),
+                topRight: Radius.circular(4),
+                bottomLeft: Radius.circular(15),
+                bottomRight: Radius.circular(15),
+              )
+            : BorderRadius.circular(17),
       ),
       child: Text(text, style: const TextStyle(fontSize: 15, height: 1.55)),
     ),
@@ -429,10 +451,11 @@ class _ChatState extends State<Chat> {
               ],
               if (!desktop && turn.toolName != ToolSpec.devices.id)
                 icon('编辑消息', Icons.edit_outlined, () => edit(turn)),
-              icon('重新生成', Icons.refresh_rounded, () {
-                widget.replay(turn, turn.question);
-                follow();
-              }),
+              if (turn.summary == null)
+                icon('重新生成', Icons.refresh_rounded, () {
+                  widget.replay(turn, turn.question);
+                  follow();
+                }),
               if (desktop)
                 PopupMenuButton<String>(
                   tooltip: '更多回答操作',
@@ -465,6 +488,7 @@ class _ChatState extends State<Chat> {
                       const PopupMenuItem(value: 'quote', child: Text('引用回答')),
                     if (turn.status == 'complete' &&
                         turn.tool.isEmpty &&
+                        turn.summary == null &&
                         turn == topic.messages.last)
                       const PopupMenuItem(
                         value: 'continue',
@@ -480,6 +504,7 @@ class _ChatState extends State<Chat> {
               if (!desktop &&
                   turn.status == 'complete' &&
                   turn.tool.isEmpty &&
+                  turn.summary == null &&
                   turn == topic.messages.last)
                 TextButton(
                   onPressed: () => submit('请从上一条回答的末尾继续，不要重复已回答的部分。'),
@@ -491,21 +516,49 @@ class _ChatState extends State<Chat> {
     );
   }
 
+  Widget source(Turn turn) {
+    final loc = widget.book?.execution;
+    if (loc == null ||
+        turn.origin == null ||
+        turn.sender == loc.self &&
+            turn.executor == loc.self &&
+            turn.origin?['modelPeer'] == null) {
+      return const SizedBox.shrink();
+    }
+    return Text(
+      [
+        if (turn.sender != loc.self && turn.sender != turn.executor)
+          '来自 ${loc.name(turn.sender, turn.origin?["senderName"])}',
+        '${loc.name(turn.executor, turn.origin?["executorName"])} 执行',
+        if (turn.origin?['modelPeer'] != null)
+          '模型来自 ${loc.name(turn.origin!["modelPeer"])}',
+      ].join(' · '),
+      style: Theme.of(context).textTheme.bodySmall,
+    );
+  }
+
+  Widget replyAuthor(Turn turn) => Flexible(
+    child: Text(
+      assistantName(turn),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: const TextStyle(fontWeight: FontWeight.w600),
+    ),
+  );
+
   Widget reply(Turn turn) {
     if (turn.toolName == ToolSpec.tasks.id && widget.taskCard != null) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           bubble(DeviceNames.present(turn.question, mentions: true)),
+          source(turn),
           const SizedBox(height: 20),
           Row(
             children: [
               Image.asset('assets/logo.png', width: 22),
               const SizedBox(width: 8),
-              const Text(
-                'ABox 助手',
-                style: TextStyle(fontWeight: FontWeight.w600),
-              ),
+              replyAuthor(turn),
               const SizedBox(width: 10),
               Text(
                 TimeOfDay.fromDateTime(
@@ -519,8 +572,11 @@ class _ChatState extends State<Chat> {
           Align(
             alignment: Alignment.centerLeft,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560),
-              child: widget.taskCard!(turn),
+              constraints: BoxConstraints(maxWidth: workbench ? 696 : 560),
+              child: Padding(
+                padding: EdgeInsets.only(left: workbench ? 32 : 0),
+                child: widget.taskCard!(turn),
+              ),
             ),
           ),
           if (!turn.active &&
@@ -537,15 +593,13 @@ class _ChatState extends State<Chat> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         bubble(DeviceNames.present(turn.question, mentions: true)),
+        source(turn),
         const SizedBox(height: 16),
         Row(
           children: [
             Image.asset('assets/logo.png', height: 22, width: 22),
             const SizedBox(width: 8),
-            const Text(
-              'ABox 助手',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
+            replyAuthor(turn),
             const SizedBox(width: 8),
             Text(
               TimeOfDay.fromDateTime(date).format(context),
@@ -608,7 +662,11 @@ class _ChatState extends State<Chat> {
           Text('本轮仅由模型回答，未查询设备', style: Theme.of(context).textTheme.bodySmall),
         if (turn.answer.isNotEmpty && turn.toolName != ToolSpec.workspace.id)
           Padding(
-            padding: const EdgeInsets.only(top: 8, bottom: 10),
+            padding: EdgeInsets.only(
+              left: workbench ? 32 : 0,
+              top: 8,
+              bottom: 10,
+            ),
             child: AnswerMarkdown(
               turn.toolName == ToolSpec.devices.id
                   ? DeviceNames.present(turn.answer, markdown: true)
@@ -624,8 +682,10 @@ class _ChatState extends State<Chat> {
               ),
               const SizedBox(width: 10),
               Text(
-                turn.status == 'streaming'
-                    ? '正在生成 · ${turn.chunks} 个文本片段'
+                turn.summary == '跨设备任务'
+                    ? '跨设备任务进行中'
+                    : turn.status == 'streaming'
+                    ? '正在生成'
                     : turn.label,
                 style: TextStyle(fontSize: 13, color: c.primary),
               ),
@@ -650,7 +710,10 @@ class _ChatState extends State<Chat> {
             child: const Text('重新发送'),
           ),
         if (!turn.active && turn.toolName != ToolSpec.workspace.id)
-          controls(turn),
+          Padding(
+            padding: EdgeInsets.only(left: workbench ? 32 : 0),
+            child: controls(turn),
+          ),
       ],
     );
   }
@@ -682,19 +745,28 @@ class _ChatState extends State<Chat> {
     final book = widget.book;
     if (book == null) return;
     final files = widget.lastRows?.call() ?? [];
+    final knowledge = book.services.available('knowledge').toList();
     final item = await sheet<String>(context, '引用到对话', [
+      for (final (n, v) in knowledge.indexed)
+        option(
+          'kb/$n',
+          book.services.title(v),
+          '搜索知识库',
+          Icons.menu_book_outlined,
+        ),
       option('history-search', '搜索历史对话', '选择片段后插入输入框', Icons.manage_search),
       for (final p in widget.peers.where((p) => p.trusted))
         option('@${p.cardName} ', p.cardName, p.availability, Icons.devices),
       if (topic.messages.any((m) => m.result?['job'] != null))
         option('这些文件', '上次的文件清单', '也可输入“第二个”或“最后一个”', Icons.folder_outlined),
-      for (final id in book.agents.agents)
-        option(
-          'agent/$id',
-          '@${book.agents.body(id)!['label']}',
-          '在当前对话中切换',
-          Icons.smart_toy_outlined,
-        ),
+      if (!book.execution.remote(topic))
+        for (final id in book.agents.agents)
+          option(
+            'agent/$id',
+            '@${book.agents.body(id)!['label']}',
+            '在当前对话中切换',
+            Icons.smart_toy_outlined,
+          ),
       option('manage', '切换智能体', '', Icons.tune),
       for (final (i, f) in files.take(50).indexed)
         option(
@@ -705,6 +777,23 @@ class _ChatState extends State<Chat> {
         ),
     ]);
     if (!mounted || item == null || widget.blocked) return;
+    if (item.startsWith('kb/')) {
+      if (draft.text.endsWith('@')) {
+        draft.text = draft.text.substring(0, draft.text.length - 1);
+        topic.draft = draft.text;
+      }
+      await readService(
+        context,
+        book,
+        knowledge[int.parse(item.substring(3))],
+        quote: (quote) {
+          if (mounted && !widget.blocked) {
+            insert(draft.text.isEmpty ? quote : '\n$quote');
+          }
+        },
+      );
+      return;
+    }
     if (item == 'history-search') {
       await recall(book);
       return;
@@ -1243,7 +1332,13 @@ class _ChatState extends State<Chat> {
               ),
         decoration: BoxDecoration(
           color: dark ? c.surfaceContainerLow : c.surface,
-          borderRadius: BorderRadius.circular(compact ? 16 : 20),
+          borderRadius: BorderRadius.circular(
+            compact
+                ? 16
+                : workbench
+                ? 17
+                : 20,
+          ),
           border: Border.all(
             color: input.hasFocus
                 ? c.primary.withValues(alpha: .85)
@@ -1283,9 +1378,77 @@ class _ChatState extends State<Chat> {
                 ),
                 icon('引用设备、文件或智能体', Icons.alternate_email, mention),
               ],
+              if (workbench && !compact) ...[
+                const SizedBox(height: 18, child: VerticalDivider(width: 12)),
+                Expanded(
+                  flex: 3,
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: Align(
+                          widthFactor: 1,
+                          alignment: Alignment.centerLeft,
+                          heightFactor: 1,
+                          child: TextButton(
+                            key: widget.agentKey,
+                            onPressed: widget.chooseAgent,
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                              ),
+                              minimumSize: const Size(0, 34),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.smart_toy_outlined, size: 17),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    topic.route?['label'] ??
+                                        topic.agentName ??
+                                        '通用对话',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      color: c.onSurface,
+                                    ),
+                                  ),
+                                ),
+                                const Icon(Icons.expand_more, size: 15),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (widget.device == '自动选择' &&
+                          topic.target.isEmpty &&
+                          topic.filePeers.isEmpty)
+                        Tooltip(
+                          key: widget.targetKey,
+                          message: '选择目标设备',
+                          child: IconButton(
+                            onPressed: widget.chooseDevice,
+                            icon: Icon(
+                              topic.autoTools
+                                  ? Icons.devices_outlined
+                                  : Icons.chat_bubble_outline,
+                              size: 17,
+                            ),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
               if (compact)
                 icon('选择目标设备', Icons.devices_outlined, widget.chooseDevice)
-              else
+              else if (!workbench ||
+                  widget.device != '自动选择' ||
+                  topic.target.isNotEmpty ||
+                  topic.filePeers.isNotEmpty)
                 Expanded(
                   flex: desktop ? 3 : 1,
                   child: Align(
@@ -1407,10 +1570,14 @@ class _ChatState extends State<Chat> {
   @override
   Widget build(BuildContext context) => Center(
     child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 802),
+      constraints: BoxConstraints(maxWidth: workbench ? 920 : 802),
       child: Padding(
         padding: EdgeInsets.symmetric(
-          horizontal: phoneLayout(context) ? 15 : 24,
+          horizontal: phoneLayout(context)
+              ? 15
+              : workbench && MediaQuery.sizeOf(context).width >= 1350
+              ? 48
+              : 24,
         ),
         child: LayoutBuilder(
           builder: (context, space) => Column(

@@ -78,8 +78,12 @@ class _AgentExecution {
             available,
             remote: remote,
             guard: guard,
-            ask: (prompt) =>
-                run.modelPlan(selected, route, task: prompt, proposal: true),
+            ask: (prompt) => run.modelPlan(
+              selected,
+              topic.modelRoute,
+              task: prompt,
+              proposal: true,
+            ),
           ).timeout(
             const Duration(seconds: 45),
             onTimeout: () {

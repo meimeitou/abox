@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_notice.dart';
 import 'lan.dart';
+import 'windows_clipboard.dart';
 import 'directories.dart';
 import 'conversations.dart';
 import 'tool_registry.dart';
@@ -55,9 +56,14 @@ class ClipboardController {
       });
     }
   }
-  static const _native = MethodChannel('abox/clipboard');
+  static final MethodChannel _native = Platform.isWindows
+      ? const WindowsClipboard()
+      : const MethodChannel('abox/clipboard');
   static bool get supported =>
-      Platform.isMacOS || Platform.isAndroid || Platform.isIOS;
+      Platform.isMacOS ||
+      Platform.isAndroid ||
+      Platform.isIOS ||
+      Platform.isWindows;
   final DirectoryService directories;
   final _writes = <String, _ClipboardWrite>{};
   Completer<String>? _receipt;

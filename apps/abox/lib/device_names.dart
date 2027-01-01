@@ -9,6 +9,7 @@ abstract final class DeviceNames {
   static String _local = '';
 
   static String get localName {
+    if (Platform.isWindows) return 'Windows 电脑';
     if (Platform.isMacOS) {
       final name = Platform.localHostname.replaceFirst(RegExp(r'\.local$'), '');
       if (name.isNotEmpty) return name;
@@ -76,7 +77,7 @@ abstract final class DeviceNames {
     bool markdown = false,
   }) {
     final pattern = mentions
-        ? RegExp(r'@([a-fA-F0-9]{10})(?![a-zA-Z0-9])')
+        ? RegExp(r'@([a-fA-F0-9]{64}|[a-fA-F0-9]{10})(?![a-zA-Z0-9])')
         : RegExp(r'\b([a-fA-F0-9]{10})\b');
     return value.replaceAllMapped(pattern, (m) {
       var name = resolve(m[1]!);

@@ -1,0 +1,39 @@
+name: Publish Linux release
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Successful Build ABox run on the current main commit
+        type: string
+        required: true
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: linux-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the exact green build and publish both archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" |
+            jq -e --arg sha "$GITHUB_SHA" '.head_sha==$sha and .head_branch=="main" and .event=="push" and .path==".github/workflows/build.yml" and .conclusion=="success"'
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("crates/cli/Cargo.toml","rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          for arch in aarch64 x86_64; do
+            gh run download "$RUN" -n "ABox-linux-$arch" -D dist
+            (cd dist && sha256sum -c "abox-linux-$arch.tar.gz.sha256")
+          done
+          cp deploy/linux/get.sh dist/
+          gh release create "v$version" --target "$GITHUB_SHA" --title "ABox Linux v$version" --notes "Linux x86_64 / ARM64 · [安装与使用](https://github.com/$GITHUB_REPOSITORY/blob/v$version/docs/linux.md)" dist/abox-linux-{aarch64,x86_64}.tar.gz{,.sha256} dist/get.sh

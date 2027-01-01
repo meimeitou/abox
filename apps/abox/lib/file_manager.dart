@@ -8,6 +8,7 @@ import 'package:flutter/services.dart' show HardwareKeyboard;
 import 'share_inbox.dart' show ShareInbox, checkNames;
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -17,6 +18,8 @@ import 'input_fields.dart';
 
 import 'directories.dart';
 import 'lan.dart';
+
+part 'linux_files.dart';
 
 class FileManager extends StatefulWidget {
   const FileManager(
@@ -117,6 +120,7 @@ class _FileManagerState extends State<FileManager> {
       context: context,
       position: RelativeRect.fromRect(pos & Size.zero, Offset.zero & size),
       items: [
+        ...changes(),
         const PopupMenuItem(value: 'preview', child: Text('预览')),
         const PopupMenuItem(value: 'copy', child: Text('复制文件名')),
         PopupMenuItem(
@@ -128,6 +132,10 @@ class _FileManagerState extends State<FileManager> {
       ],
     );
     if (!mounted || busy || !rows.contains(item)) return;
+    if (const {'copyFile', 'move', 'trash'}.contains(action)) {
+      await linuxAction(action!, item);
+      return;
+    }
     if (action == 'copy') {
       await copyWithNotice(context, item['name']);
     }
@@ -158,7 +166,8 @@ class _FileManagerState extends State<FileManager> {
       showAppNotice(context, '目标连接已改变，请重新选择');
       return;
     }
-    var direct = batch.every((x) => x['size'] >= 0);
+    var direct =
+        (!linuxRoot || manageRoot) && batch.every((x) => x['size'] >= 0);
     final known = direct;
     final total = batch.fold<int>(0, (n, x) => n + (x['size'] as int));
     final ok =
@@ -231,6 +240,20 @@ class _FileManagerState extends State<FileManager> {
     await run(() async {
       stop = false;
       try {
+        if (linuxRoot) {
+          var sent = 0;
+          for (final row in batch) {
+            if (stop || !mounted) break;
+            final r = await linuxOp('send', row['path'], {'target': target.id});
+            if (r['queued'] == null) throw '直传未加入队列';
+            sent++;
+          }
+          if (mounted) {
+            showAppNotice(context, '已加入 Linux 发送队列 · $sent 项');
+            selected.clear();
+          }
+          return;
+        }
         await rpc!.sendDirect(
           from,
           target,
@@ -307,6 +330,9 @@ class _FileManagerState extends State<FileManager> {
 
   Future<void> reload([String? method, String? id]) => run(() async {
     if (method != null) await folders.invokeMethod(method, {'root': id});
+    if (method == "folderRemove" && id != null) {
+      rpc?.book.services.removeRoot(id);
+    }
     local = await folderRows();
   });
   Future<Entry> ask(
@@ -345,6 +371,7 @@ class _FileManagerState extends State<FileManager> {
           offset: rows.length,
         );
         anchor = null;
+        if (result['access'] != null) root?['access'] = result['access'];
         rows.addAll(List<Entry>.from(result['rows']));
         more = result['more'] == true;
         truncated = result['truncated'] == true;
@@ -373,7 +400,15 @@ class _FileManagerState extends State<FileManager> {
     ],
   );
   Future<void> preview(Entry item) => run(() async {
-    final r = await ask('preview', item['path']);
+    final ext = item['name'].toString().split('.').last.toLowerCase();
+    if (linuxRoot && ext == 'pdf') {
+      await pdf(item);
+      return;
+    }
+    final r =
+        linuxRoot && const {'jpg', 'png', 'jpeg', 'webp', 'gif'}.contains(ext)
+        ? await imagePreview(item)
+        : await ask('preview', item['path']);
     if (!mounted || !widget.visible) return;
     if (r['image'] is String) {
       if (thumbs.length >= 40) thumbs.remove(thumbs.keys.first);
@@ -610,7 +645,13 @@ class _FileManagerState extends State<FileManager> {
                     width: 90,
                     child: Text(dir ? '文件夹' : sizeText(item['size'])),
                   ),
-                  if (dir)
+                  if (dir && manageRoot)
+                    PopupMenuButton<String>(
+                      enabled: !busy,
+                      onSelected: (a) => linuxAction(a, item),
+                      itemBuilder: (_) => changes().skip(1).toList(),
+                    )
+                  else if (dir)
                     const Icon(Icons.chevron_right)
                   else
                     IconButton(
@@ -642,7 +683,33 @@ class _FileManagerState extends State<FileManager> {
         dir ? Icons.folder : Icons.insert_drive_file_outlined,
         color: Theme.of(context).colorScheme.primary,
       ),
-      trailing: dir
+      trailing: writeRoot
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!dir)
+                  Checkbox(
+                    value: checked,
+                    onChanged: busy
+                        ? null
+                        : (_) => select(item, list, toggle: true),
+                  ),
+                if (!dir || manageRoot)
+                  PopupMenuButton<String>(
+                    enabled: !busy,
+                    onSelected: (a) => linuxAction(a, item),
+                    itemBuilder: (_) => changes()
+                        .where(
+                          (e) =>
+                              !dir ||
+                              e is PopupMenuItem<String> &&
+                                  e.value != 'copyFile',
+                        )
+                        .toList(),
+                  ),
+              ],
+            )
+          : dir
           ? const Icon(Icons.chevron_right)
           : Checkbox(
               key: ValueKey('select-$key'),
@@ -891,6 +958,7 @@ class _FileManagerState extends State<FileManager> {
                 onPressed: () => setState(() => grid = !grid),
                 icon: Icon(grid ? Icons.view_list_outlined : Icons.grid_view),
               ),
+            if (linuxRoot) linuxMenu(),
             IconButton(
               tooltip: '刷新目录',
               onPressed: busy ? null : () => browse(),
@@ -903,7 +971,9 @@ class _FileManagerState extends State<FileManager> {
             fieldKey: const ValueKey('folder-search'),
             controller: search,
             enabled: !busy,
-            hint: '搜索当前目录和子目录',
+            hint: linuxRoot
+                ? '搜索名称、type=pdf、size>=1024 或 since=时间戳'
+                : '搜索当前目录和子目录',
             onSubmitted: (v) => browse(query: v.trim()),
           ),
         if (rows.isEmpty && !busy && error.isEmpty)

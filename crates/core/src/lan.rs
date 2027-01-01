@@ -2,7 +2,9 @@
 #[cfg(feature = "agent")]
 pub mod agent;
 pub mod clipboard;
+mod direct;
 mod files;
+pub use direct::{Direction, Route};
 #[cfg(all(
     debug_assertions,
     any(
@@ -67,6 +69,8 @@ pub struct Snapshot {
     pub pairing_failed: bool,
     pub relay_ready: bool,
     pub interfaces: usize,
+    pub listen_port: u16,
+    pub bound: Vec<SocketAddr>,
     pub devices: Vec<Device>,
     pub transfers: Vec<Transfer>,
     pub error: Option<String>,
@@ -75,6 +79,8 @@ pub struct Snapshot {
 #[derive(Clone, Serialize)]
 pub struct Device {
     pub session: Option<String>,
+    pub initiated: bool,
+    pub route: Route,
     pub id: String,
     pub code: String,
     pub trusted: bool,
@@ -89,6 +95,10 @@ pub struct Device {
 #[derive(Serialize, Deserialize)]
 struct Identity {
     secret: [u8; 32],
+    #[serde(default)]
+    listen_port: u16,
+    #[serde(default)]
+    routes: BTreeMap<String, Route>,
     trusted: BTreeSet<EndpointId>,
     clipboard: BTreeMap<String, Policy>,
 }
@@ -102,6 +112,8 @@ impl Identity {
                 let identity = Self {
                     secret: SecretKey::generate().to_bytes(),
                     trusted: BTreeSet::new(),
+                    routes: BTreeMap::new(),
+                    listen_port: 0,
                     clipboard: BTreeMap::new(),
                 };
                 identity.save(dir)?;
@@ -291,7 +303,9 @@ enum Command {
     Send(EndpointId, String, String, Option<QueueItem>),
     Respond(String, u8),
     Invite(EndpointId),
-    Ticket(Option<EndpointId>, Option<Ticket>),
+    Ticket(Option<EndpointId>, Option<Ticket>, Option<Route>),
+    Port(u16),
+    Route(EndpointId, Route),
     Trust(EndpointId, bool),
 }
 
@@ -340,6 +354,11 @@ impl Lan {
     }
 
     pub fn open(dir: PathBuf, mode: Mode) -> Result<Self> {
+        Self::open_with_port(dir, mode, None)
+    }
+
+    /// A daemon can require a stable UDP port on first start, without editing identity files.
+    pub fn open_with_port(dir: PathBuf, mode: Mode, listen_port: Option<u16>) -> Result<Self> {
         let (commands, rx) = mpsc::channel(16);
         let (tx, state) = watch::channel(Snapshot::default());
         let services = Services::default();
@@ -355,7 +374,7 @@ impl Lan {
                         .worker_threads(2)
                         .enable_all()
                         .build()?;
-                    rt.block_on(run(dir, mode, rx, &tx, shared))
+                    rt.block_on(run(dir, mode, rx, &tx, shared, listen_port))
                 });
                 if let Err(e) = result {
                     tx.send_modify(|s| s.error = Some(e.to_string()));
@@ -423,9 +442,9 @@ impl Lan {
                 .map_err(|_| anyhow::anyhow!("无效邀请"))
         };
         let cmd = match request.split_once(':') {
-            None if request == "cancel" => Command::Ticket(None, None),
-            Some(("offer", hex)) => Command::Ticket(None, Some(parse(hex)?)),
-            Some((id, hex)) => Command::Ticket(Some(id.parse()?), Some(parse(hex)?)),
+            None if request == "cancel" => Command::Ticket(None, None, None),
+            Some(("offer", hex)) => Command::Ticket(None, Some(parse(hex)?), None),
+            Some((id, hex)) => Command::Ticket(Some(id.parse()?), Some(parse(hex)?), None),
             _ => anyhow::bail!("无效邀请"),
         };
         self.commands.try_send(cmd)?;
@@ -530,6 +549,11 @@ fn path_info(
         iroh::TransportAddr::Ip(addr) => match private(addr.ip()) {
             Some(ip) if nets.iter().any(|net| net.contains(&ip)) => "lan",
             Some(_) => "direct",
+            None if addr.ip().is_loopback()
+                || matches!(addr.ip(), IpAddr::V6(v) if v.is_unique_local() || v.is_unicast_link_local() || v.segments()[0] & 0xffc0 == 0xfec0) =>
+            {
+                "direct"
+            }
             None => "internet",
         },
         _ => "unknown",
@@ -541,14 +565,14 @@ fn path_info(
     Some((kind.into(), path.rtt().as_millis() as u64, host))
 }
 
-// Keep simultaneous dials deterministic, but a stalled LAN dial (e.g. to an
-// emulator behind NAT) must not block a working inbound path for 24 seconds.
-fn prefer_inbound(online: bool, lower_peer: bool, local_dial: Option<Duration>) -> bool {
-    !online && (lower_peer || local_dial.is_some_and(|age| age >= Duration::from_secs(2)))
+// Both peers prefer the smaller key's dial in a race. Keep a verified
+// inbound connection in reserve until the preferred dial proves usable.
+fn prefer_inbound(online: bool, lower_peer: bool, dialing: bool) -> bool {
+    !online && lower_peer && dialing
 }
 
 struct Session {
-    dialing_since: Option<Instant>,
+    dial: bool,
     epoch: String,
     send: mpsc::Sender<(SendSource, String)>,
     link: watch::Receiver<Option<Connection>>,
@@ -573,7 +597,6 @@ impl Session {
         errors: mpsc::Sender<String>,
         services: Services,
     ) -> Self {
-        let dialing_since = dial.then(Instant::now);
         let online = Arc::new(AtomicBool::new(false));
         let flag = online.clone();
         let epoch = iroh::SecretKey::generate().public().to_string();
@@ -612,6 +635,7 @@ impl Session {
                 }
             };
             tokio::pin!(ping);
+            let mut control = JoinSet::new();
             let mut clips = JoinSet::new();
             let mut jobs = JoinSet::new();
             let mut last_ping = Instant::now();
@@ -638,9 +662,12 @@ impl Session {
                             tx.finish()?;
                             last_ping=Instant::now();
                             established();
+                        } else if &prefix==clipboard::catalog::CONTROL && flag.load(Ordering::Relaxed) && control.len()<4 {
+                            let (board,conn,epoch,files)=(board.clone(),conn.clone(),session.clone(),files.clone());
+                            control.spawn(async move{let _=board.serve_directory(conn,epoch,files,tx,rx,true).await;});
                         } else if &prefix==clipboard::catalog::MAGIC && flag.load(Ordering::Relaxed) && jobs.len()<4 {
                             let (board,conn,epoch,files)=(board.clone(),conn.clone(),session.clone(),files.clone());
-                            jobs.spawn(async move{let _=board.serve_directory(conn,epoch,files,tx,rx).await;});
+                            jobs.spawn(async move{let _=board.serve_directory(conn,epoch,files,tx,rx,false).await;});
                         } else if &prefix==clipboard::SYNC && flag.load(Ordering::Relaxed) && clips.len()<2 {
                             let (board,peer,epoch)=(board.clone(),conn.remote_id(),session.clone());
                             clips.spawn(async move{let _=board.accept_sync(peer,epoch,tx,rx).await;});
@@ -669,13 +696,14 @@ impl Session {
                             }
                         }
                     }
+                    Some(_)=control.join_next(), if !control.is_empty()=>{}
                     Some(_)=clips.join_next(), if !clips.is_empty()=>{}
                     Some(_)=jobs.join_next(), if !jobs.is_empty()=>{}
                 }
             }
         });
         Self {
-            dialing_since,
+            dial,
             epoch,
             task,
             online,
@@ -696,23 +724,8 @@ fn reconnect_delay(failures: u32, lower_key: bool) -> Duration {
     })
 }
 
-async fn run(
-    dir: PathBuf,
-    mode: Mode,
-    mut commands: mpsc::Receiver<Command>,
-    state: &watch::Sender<Snapshot>,
-    services: Services,
-) -> Result<()> {
-    let board = services.board.clone();
-    let mut identity = Identity::load(&dir).context("无法读取本机身份")?;
-    board.policies(&identity.clipboard);
-    let mut pulls = JoinSet::new();
-    let files = Files::new(&dir)?;
-    #[cfg(feature = "agent")]
-    services.agent.attach(files.clone());
-    let (errors, mut alerts) = mpsc::channel(16);
-    let internet = mode != Mode::Local;
-    let builder = match &mode {
+async fn bind_endpoint(mode: &Mode, identity: &Identity, port: u16) -> Result<Endpoint> {
+    let builder = match mode {
         Mode::Private { relay, relay_only } => {
             let builder = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::custom([relay.clone()]))
@@ -759,7 +772,15 @@ async fn run(
         Mode::RelayTest => Endpoint::builder(presets::N0).clear_ip_transports(),
     };
     #[cfg(feature = "direct-probe")]
-    let (builder, bind_ip) = probe_bind(builder, mode == Mode::Internet)?;
+    let (builder, bind_ip) = probe_bind(builder, *mode == Mode::Internet)?;
+    let builder = if port != 0 {
+        builder
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))?
+            .bind_addr(SocketAddr::from(([0u16; 8], port)))?
+    } else {
+        builder
+    };
     let endpoint = builder
         .secret_key(SecretKey::from_bytes(&identity.secret))
         .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec()])
@@ -767,6 +788,45 @@ async fn run(
         .await?;
     #[cfg(feature = "direct-probe")]
     check_probe_bind(&endpoint, bind_ip)?;
+    Ok(endpoint)
+}
+
+async fn run(
+    dir: PathBuf,
+    mode: Mode,
+    mut commands: mpsc::Receiver<Command>,
+    state: &watch::Sender<Snapshot>,
+    services: Services,
+    listen_port: Option<u16>,
+) -> Result<()> {
+    let board = services.board.clone();
+    let mut identity = Identity::load(&dir).context("无法读取本机身份")?;
+    board.policies(&identity.clipboard);
+    let mut pulls = JoinSet::new();
+    let files = Files::new(&dir)?;
+    #[cfg(feature = "agent")]
+    services.agent.attach(files.clone());
+    let (errors, mut alerts) = mpsc::channel(16);
+    let internet = mode != Mode::Local;
+    let relay_only = matches!(
+        mode,
+        Mode::RelayTest
+            | Mode::Private {
+                relay_only: true,
+                ..
+            }
+    );
+    if let Some(port) = listen_port {
+        identity.listen_port = port;
+    }
+    let port = if relay_only { 0 } else { identity.listen_port };
+    let (endpoint, port_error) = match bind_endpoint(&mode, &identity, port).await {
+        Err(_) if port != 0 && listen_port.is_none() => (
+            bind_endpoint(&mode, &identity, 0).await?,
+            Some(format!("UDP 端口 {port} 不可用，已临时使用自动端口")),
+        ),
+        result => (result?, None),
+    };
     let me = endpoint.id();
     let mut relay_status = endpoint.home_relay_status();
     let mut nets = vec![];
@@ -778,6 +838,8 @@ async fn run(
     let mut offer: Option<(Ticket, Instant)> = None;
     let mut paired: Option<(EndpointId, Instant)> = None;
     let mut pairing_failed = false;
+    let mut ticket_route: Option<Route> = None;
+    let mut reserves = BTreeMap::<EndpointId, (Instant, Connection)>::new();
     let mut calls = JoinSet::new();
     let mut requests = JoinSet::<Result<TicketRequest, tokio::time::error::Elapsed>>::new();
     let mut sessions = BTreeMap::<EndpointId, Session>::new();
@@ -833,6 +895,15 @@ async fn run(
                 if offer.is_some_and(|(_,at)| at.elapsed() >= TICKET_TTL) {offer=None;}
                 if paired.is_some_and(|(_,at)| at.elapsed() >= TICKET_TTL) {paired=None;}
                 invitations.retain(|_,at| at.elapsed() < Duration::from_secs(30));
+                reserves.retain(|&id,(at,conn)| {
+                    if !identity.trusted.contains(&id) || conn.close_reason().is_some()
+                        || sessions.get(&id).is_some_and(|s|s.online.load(Ordering::Acquire)) { return false; }
+                    if at.elapsed()<Duration::from_millis(650)
+                        && sessions.get(&id).is_some_and(|s|!s.task.is_finished()) {return true;}
+                    let inbound=conn.clone();
+                    sessions.insert(id,Session::start(async move {Ok(inbound)},false,files.clone(),errors.clone(),services.clone()));
+                    false
+                });
                 sessions.retain(|&id,s| {
                     if s.online.load(Ordering::Relaxed) {failures.remove(&id);}
                     if !s.task.is_finished() {return true;}
@@ -850,8 +921,8 @@ async fn run(
                         failures.remove(&addr.id);
                         // A restarted peer advertises a different port. Retire only
                         // an unfinished outbound dial to a superseded LAN address.
-                        if !internet && nearby.contains_key(&addr.id) &&
-                            sessions.get(&addr.id).is_some_and(|s| s.dialing_since.is_some() &&
+                        if !internet && identity.routes.get(&addr.id.to_string()).is_none_or(|r|r.direction==Direction::Auto) && nearby.contains_key(&addr.id) &&
+                            sessions.get(&addr.id).is_some_and(|s| s.dial &&
                                 !s.online.load(Ordering::Relaxed)) {
                             sessions.remove(&addr.id);
                         }
@@ -932,7 +1003,29 @@ async fn run(
                         continue
                     }
                     Some(Command::Trust(id, enabled)) => (id, enabled),
-                    Some(Command::Ticket(peer,ticket)) => {
+                    Some(Command::Port(port))=>{
+                        let old=identity.listen_port;
+                        identity.listen_port=port;
+                        if identity.save(&dir).is_err(){identity.listen_port=old;error=Some("无法保存端口".into());}else{error=None;}
+                        continue;
+                    }
+                    Some(Command::Route(id,route))=>{
+                        if !identity.trusted.contains(&id){continue;}
+                        let old=identity.routes.clone();
+                        if route==Route::default() {identity.routes.remove(&id.to_string());}
+                        else {identity.routes.insert(id.to_string(),route);}
+                        if identity.save(&dir).is_err(){identity.routes=old;error=Some("无法保存直连地址".into());}
+                        else {
+                            error=None;
+                            reserves.remove(&id);
+                            if sessions.get(&id).is_some_and(|s|!s.online.load(Ordering::Acquire)){sessions.remove(&id);}
+                            failures.remove(&id);
+                            retry.reset_immediately();
+                        }
+                        continue;
+                    }
+                    Some(Command::Ticket(peer,ticket,route)) => {
+                        ticket_route=route;
                         calls.abort_all();
                         calls = JoinSet::new();
                         offer=None;
@@ -941,7 +1034,16 @@ async fn run(
                         match (peer,ticket) {
                             (None,Some(token))=>offer=Some((token,Instant::now())),
                             (Some(id),Some(token)) if id!=me && !identity.trusted.contains(&id)=>{
-                                let request=redeem(endpoint.clone(),mode.paired_addr(id,&nearby),token);
+                                let ep=endpoint.clone();
+                                let addr=mode.paired_addr(id,&nearby);
+                                let direct=ticket_route.clone();
+                                let request=async move {
+                                    let target=if let Some(hints)=direct {
+                                        ensure!(!relay_only);
+                                        hints.resolve(EndpointAddr::new(id)).await?
+                                    } else {addr};
+                                    redeem(ep,target,token).await
+                                };
                                 calls.spawn(async move {(id,matches!(timeout(Duration::from_secs(25),request).await,Ok(Ok(()))))});
                             }
                             (Some(_),_)=>pairing_failed=true,
@@ -972,15 +1074,20 @@ async fn run(
                 if enabled && !nearby.contains_key(&id) && !invitations.contains_key(&id) && !paired.is_some_and(|(p,_)|p==id) { error = Some("设备已离线".into()); continue }
                 let previous = identity.trusted.clone();
                 let policies=identity.clipboard.clone();
+                let routes=identity.routes.clone();
+                if !enabled {identity.routes.remove(&id.to_string());}
+                else if paired.is_some_and(|(p,_)|p==id) && let Some(route)=ticket_route.clone() {
+                    identity.routes.insert(id.to_string(),route);
+                }
                 if !enabled{identity.clipboard.remove(&id.to_string());}
                 if enabled { identity.trusted.insert(id); } else { identity.trusted.remove(&id); }
                 if identity.save(&dir).is_err() {
                     identity.trusted = previous;
-                    identity.clipboard=policies;
+                    identity.clipboard=policies;identity.routes=routes;
                     error = Some("无法保存配对设置".into());
                 } else {
                     error = None;
-                    if !enabled { sessions.remove(&id); board.invalidate(id);board.policies(&identity.clipboard); }
+                    if !enabled { reserves.remove(&id);sessions.remove(&id); board.invalidate(id);board.policies(&identity.clipboard); }
                     failures.remove(&id);
                     retry.reset_immediately();
                 }
@@ -990,16 +1097,18 @@ async fn run(
                 let now = Instant::now();
                 let mut next = now + Duration::from_secs(60);
                 for &id in &identity.trusted {
-                    if !sessions.contains_key(&id) && (internet || nearby.contains_key(&id)) {
+                    let route=identity.routes.get(&id.to_string()).cloned().unwrap_or_default();
+                    if !sessions.contains_key(&id) && route.can_dial(nearby.contains_key(&id),internet,relay_only) {
                         if let Some((_, at)) = failures.get(&id) && *at > now {
                             next = next.min(*at);
                             continue;
                         }
                         let ep = endpoint.clone();
-                        let addr = mode.paired_addr(id, &nearby);
+                        let addr=if route.direction==Direction::Dial {EndpointAddr::new(id)}else{mode.paired_addr(id, &nearby)};
                         // A restarted LAN peer may have a new port while discovery still
                         // points to the old one. Keep the longer budget for relay setup.
                         sessions.insert(id, Session::start(async move {
+                            let addr=if relay_only || route.addresses.is_empty(){addr}else{route.resolve(addr).await?};
                             let connect = ep.connect(addr, ALPN);
                             if internet { Ok(connect.await?) }
                             else { Ok(timeout(Duration::from_secs(5), connect).await??) }
@@ -1051,7 +1160,9 @@ async fn run(
                     let local = conn.paths().iter().any(|path| {
                         path.is_selected() && matches!(path.remote_addr(), iroh::TransportAddr::Ip(addr) if private(addr.ip()).is_some())
                     });
-                    if !(local || internet && identity.trusted.contains(&id)) || id == me {
+                    let route=identity.routes.get(&id.to_string());
+                    if route.is_some_and(|r|r.direction==Direction::Dial)
+                        || !(local || (internet || route.is_some()) && identity.trusted.contains(&id)) || id == me {
                         conn.close(0u32.into(), b"LAN only");
                         continue;
                     }
@@ -1060,12 +1171,15 @@ async fn run(
                     }
                     // Simultaneous dials converge on the lower key's outbound connection.
                     let accept = sessions.get(&id).is_none_or(|s| s.task.is_finished() ||
-                        prefer_inbound(s.online.load(Ordering::Relaxed), id < me,
-                            s.dialing_since.filter(|_| local).map(|start| start.elapsed())));
+                        prefer_inbound(s.online.load(Ordering::Acquire), id < me, s.dial));
                     if accept && identity.trusted.contains(&id) {
+                        reserves.remove(&id);
                         sessions.insert(id, Session::start(async move {Ok(conn)}, false,files.clone(),errors.clone(),services.clone()));
+                    } else if identity.trusted.contains(&id) && sessions.get(&id).is_some_and(|s|
+                        s.dial && !s.online.load(Ordering::Acquire)) {
+                        reserves.entry(id).or_insert((Instant::now(),conn));
                     } else {
-                        conn.close(0u32.into(), b"not paired");
+                        conn.close(0u32.into(), b"not paired or duplicate");
                     }
                 }
             }
@@ -1088,6 +1202,12 @@ async fn run(
                         .and_then(|conn| path_info(conn, &nets))
                 });
                 Device {
+                    initiated: sessions.get(&id).is_some_and(|s| s.dial),
+                    route: identity
+                        .routes
+                        .get(&id.to_string())
+                        .cloned()
+                        .unwrap_or_default(),
                     session: sessions.get(&id).map(|s| s.epoch.clone()),
                     path: info.as_ref().map(|p| p.0.clone()),
                     relay_host: info.as_ref().and_then(|p| p.2.clone()),
@@ -1114,9 +1234,14 @@ async fn run(
             pairing_failed,
             relay_ready: relay_status.get().iter().any(|r| r.is_connected()),
             interfaces: interfaces.len(),
+            listen_port: identity.listen_port,
+            bound: endpoint.addr().ip_addrs().copied().collect(),
             transfers: files.snapshot(),
             devices,
-            error: error.clone().or_else(|| discovery_error.clone()),
+            error: error
+                .clone()
+                .or_else(|| port_error.clone())
+                .or_else(|| discovery_error.clone()),
         });
     }
     drop(discovery);
@@ -1143,13 +1268,10 @@ mod tests {
     }
 
     #[test]
-    fn pending_dial_can_yield_to_a_working_lan_connection() {
-        let stalled = Some(Duration::from_secs(3));
-        assert!(prefer_inbound(false, false, stalled));
-        assert!(!prefer_inbound(true, true, stalled));
-        assert!(!prefer_inbound(false, false, Some(Duration::ZERO)));
-        assert!(!prefer_inbound(false, false, None));
-        assert!(prefer_inbound(false, true, None));
+    fn inbound_arbitration_preserves_live_links() {
+        assert!(!prefer_inbound(true, true, true));
+        assert!(!prefer_inbound(false, false, true));
+        assert!(prefer_inbound(false, true, true));
     }
 
     #[test]

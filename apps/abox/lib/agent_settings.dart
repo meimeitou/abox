@@ -110,6 +110,7 @@ class AgentSettings {
     String? id,
     bool tools = false,
     String description = '',
+    String executor = '',
   }) {
     final key = id ?? 'a:${_id()}';
     edit(key, {
@@ -118,6 +119,7 @@ class AgentSettings {
       'model': model,
       'tools': tools,
       'description': description.trim(),
+      if (executor.isNotEmpty) 'executor': executor,
     });
     return key;
   }
@@ -220,7 +222,10 @@ class AgentSettings {
     }
     if (id.startsWith('a:')) {
       require(
-        b.length == 5 &&
+        (b.length == 5 && !b.containsKey('executor') ||
+                b.length == 6 &&
+                    b['executor'] is String &&
+                    RegExp(r'^[a-f0-9]{64}$').hasMatch(b['executor'])) &&
             ident.hasMatch(b['model']) &&
             text(b['system'], 8192) &&
             text(b['description'], 1024) &&
@@ -448,6 +453,7 @@ class AgentSettings {
   void revoke(String peer) {
     peers.remove(peer);
     syncOff.remove(peer);
+    book.execution.forget(peer);
     mesh.disconnect(peer);
     book.save();
   }
